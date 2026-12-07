@@ -3,36 +3,9 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 # import the needed modules and parameters
-from perturbation.config_params import tau_uv, finite_T, k_IR, t_range, fixed_tau
-from perturbation.rges import make_running_couplings
+from perturbation import config_params as physics
 from perturbation.JBJF_helper import J_Bnp as J_B, J_Fnp as J_F
-
-# ============================================================
-# RGE setup
-# ============================================================
-
-rc = make_running_couplings(mu0=k_IR, mu_end=2000.0)
-
-# ============================================================
-# helper functions
-# ============================================================
-
-def _rge_t_from_phys_t(t_phys):
-    t_phys_np = np.asarray(t_phys)
-    t_flat = t_phys_np.reshape(-1)
-    t_rge_flat = np.log(k_IR) + (-t_range) + t_flat
-    t_min = rc["t_min"]
-    t_rge_flat = np.maximum(t_rge_flat, t_min + 1e-8)
-    return t_rge_flat, t_phys_np.shape
-
-def get_running_couplings(t):
-    t_rge_flat, orig_shape = _rge_t_from_phys_t(t)
-    g1_   = rc["g1"](t_rge_flat).reshape(orig_shape)
-    g2_   = rc["g2"](t_rge_flat).reshape(orig_shape)
-    yt_   = rc["yt"](t_rge_flat).reshape(orig_shape)
-    lam_  = rc["lam"](t_rge_flat).reshape(orig_shape)
-    mhsq_ = rc["mhsq"](t_rge_flat).reshape(orig_shape)
-    return g1_, g2_, yt_, lam_, mhsq_
+from running_couplings import running_values as get_running_couplings
 
 # ============================================================
 # definition of masses and potential (Arnold-Espinosa scheme)
@@ -44,13 +17,13 @@ def scalar_masses_AE(rho_phys, t_phys):
     (no singlet, so a single Higgs channel)
     """
     g1, g2, yt, lam_t, mhsq_t = get_running_couplings(t_phys)
-    if fixed_tau == False:
-        tau_t = tau_uv * np.exp(-t_phys)
+    if physics.fixed_tau == False:
+        tau_t = physics.tau_uv * np.exp(-t_phys)
     else:
-        base_value = tau_uv * np.exp(-t_range)
+        base_value = physics.tau_uv * np.exp(-physics.t_range)
         tau_t = np.full_like(t_phys, base_value)
 
-    kt = k_IR * np.exp(-t_range + t_phys)
+    kt = physics.k_UV * np.exp(t_phys)
     muH2_t = mhsq_t / kt**2
 
     # Debye mass correction (Pi)
@@ -79,10 +52,10 @@ def scalar_masses_AE(rho_phys, t_phys):
 
 def gauge_masses_AE(rho_phys, t_phys):
     eps = 1e-10
-    if fixed_tau == False:
-        tau_t = tau_uv * np.exp(-t_phys)
+    if physics.fixed_tau == False:
+        tau_t = physics.tau_uv * np.exp(-t_phys)
     else:
-        base_value = tau_uv * np.exp(-t_range)
+        base_value = physics.tau_uv * np.exp(-physics.t_range)
         tau_t = np.full_like(t_phys, base_value)
 
     g1, g2, yt, _, _ = get_running_couplings(t_phys)
@@ -173,7 +146,7 @@ def u_thermal_finiteT_AE(t_phys, rho_phys):
 
 def u_pert(t_phys, rho_phys):
     g1_t, g2_t, yt_t, lam_t, mhsq_t = get_running_couplings(t_phys)
-    kt = k_IR * np.exp(-t_range + t_phys)
+    kt = physics.k_UV * np.exp(t_phys)
 
     muH2_t = mhsq_t / kt**2
 

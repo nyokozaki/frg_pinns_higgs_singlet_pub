@@ -144,12 +144,13 @@ class Grid2D:
             for off, cv in zip(offsets, c):
                 d[sl(i)] = d[sl(i)] + cv * U[sl(i + int(off))]
 
-        add(0, cls._ORDER4_OFFSETS[0])
-        add(1, cls._ORDER4_OFFSETS[1])
-        for i in range(2, n - 2):
-            add(i, cls._ORDER4_OFFSETS["mid"])
-        add(n - 2, cls._ORDER4_OFFSETS[-2])
-        add(n - 1, cls._ORDER4_OFFSETS[-1])
+        offsets = cls._ORDER4_OFFSETS["mid"]
+        weights = _fd_coeffs(offsets, deriv_order) / h ** deriv_order
+        interior = sl(slice(2, n - 2))
+        for offset, weight in zip(offsets, weights):
+            d[interior] += weight * U[sl(slice(2 + offset, n - 2 + offset))]
+        for edge in (0, 1, -2, -1):
+            add(edge % n, cls._ORDER4_OFFSETS[edge])
         return d
 
     @staticmethod

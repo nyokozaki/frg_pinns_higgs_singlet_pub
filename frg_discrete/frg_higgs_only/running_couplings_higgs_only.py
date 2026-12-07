@@ -15,8 +15,14 @@ alongside torch autodiff is sufficient here (no precision problem).
 import numpy as np
 from scipy.integrate import solve_ivp
 
-from perturbation.config_params import k_IR, t_range, lamH, mhsq, vew
-from perturbation.gauge_one_loop import gauge_couplings_1loop
+if __package__:
+    from ..frg_discrete.perturbation.config_params import k_IR, t_range, lamH, mhsq, vew
+    from ..frg_discrete.perturbation.gauge_one_loop import gauge_couplings_1loop
+    from ..frg_discrete.perturbation.rges import extend_running_couplings
+else:
+    from perturbation.config_params import k_IR, t_range, lamH, mhsq, vew
+    from perturbation.gauge_one_loop import gauge_couplings_1loop
+    from perturbation.rges import extend_running_couplings
 
 PARAM_ORDER = ["g1", "g2", "g3", "yt", "lam", "mhsq"]
 
@@ -216,7 +222,8 @@ def make_running_couplings(mu0=150.0, mu_end=2000.0, init=None, method="RK45", r
 # 3. FRG UV matching (same role as frg_discrete/running_couplings.py)
 # ==========================================
 
-rc = make_running_couplings(mu0=k_IR, mu_end=2000.0)
+_reference_rc = make_running_couplings(mu0=k_IR, mu_end=2000.0)
+rc = _reference_rc
 
 _tuv = 0.0
 _trge = np.log(k_IR) + (-t_range) + _tuv
@@ -231,12 +238,17 @@ print('lamH, mhsq at UV scale (Higgs-only)', lamH_uv, _mhsq_uv)
 tree_params = [aH, lamH_uv]
 
 
+def configure_ir_scale(mu_min):
+    """Set the lower RGE endpoint for the fixed UV benchmark."""
+    global rc
+    rc = extend_running_couplings(_reference_rc, mu_min, solve_rge, PARAM_ORDER)
+
+
 def _rge_t_from_phys_t(t_phys):
     t_phys_arr = np.asarray(t_phys, dtype=float)
     t_rge = np.log(k_IR) + (-t_range) + t_phys_arr
-    t_min = rc["t_min"]
-    t_rge = np.maximum(t_rge, t_min + 1e-8)
-    return t_rge
+    edge_offset = 1e-8 if rc is _reference_rc else 0.
+    return np.maximum(t_rge, rc["t_min"] + edge_offset)
 
 
 def get_running_couplings(t_phys):

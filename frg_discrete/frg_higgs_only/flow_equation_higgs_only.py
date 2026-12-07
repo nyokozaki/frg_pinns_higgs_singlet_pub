@@ -14,24 +14,26 @@ import numpy as np
 
 from perturbation.config_params import tau_uv, finite_T
 from running_couplings_higgs_only import get_running_couplings
-from seed_potential_higgs_only import aH, lamH
+from seed_potential_higgs_only import aH, lamH, tree_spectrum
+from litim_eta import higgs_eta
 
 kloop = 1.0 / (12.0 * np.pi ** 2)
 NGS = 3.0
-LPAp = 1.0
 EPS = 1e-10
 
 
-def eta_rho(t_phys):
-    g1, g2, yt = get_running_couplings(t_phys)
-    gamma = (1.0 / (16.0 * np.pi ** 2)) * (
-        3.0 * yt ** 2 - 3.0 * g1 ** 2 / 4.0 - 9.0 * g2 ** 2 / 4.0
-    )
-    return 2.0 * gamma
+def evaluate_eta(t_phys, rho, truncation="lpa-prime"):
+    """Evaluate the truncation's anomalous dimensions on the given background."""
+    if truncation == "lpa":
+        return 0.0
+    if truncation != "lpa-prime":
+        raise ValueError(f"unknown truncation: {truncation}")
+    tau = tau_uv*np.exp(-t_phys) if finite_T else 0.
+    return higgs_eta(rho, *tree_spectrum(t_phys, rho), tau)
 
 
-def _coth(x, eps=0.0):
-    return np.cosh(x) / (np.sinh(x) + eps)
+def _coth(x):
+    return 1.0 / np.tanh(x)
 
 
 def _inv_sqrt(m2, floor=EPS):
@@ -128,22 +130,24 @@ def _rloop_from_derivs(t_phys, rho, u_rho, u_rhorho, warn_on_tachyon=False, mass
     return rloop
 
 
-def flow_rhs(t_phys, U, grid, warn_on_tachyon=False, scheme="upwind", mass_floor=0.0):
+def flow_rhs(t_phys, U, grid, warn_on_tachyon=False, scheme="upwind", mass_floor=0.0,
+             *, truncation="lpa-prime", eta=None):
     """Return du/dt(t_phys, rho) over the whole grid (integrates the full u directly)."""
     u_rho, u_rhorho = grid.derivatives(U, scheme=scheme)
     rho = grid.RHO
 
-    eta_r = eta_rho(t_phys)
+    eta_r = evaluate_eta(t_phys, rho, truncation) if eta is None else eta
 
     rloop = _rloop_from_derivs(
         t_phys, rho, u_rho, u_rhorho, warn_on_tachyon=warn_on_tachyon, mass_floor=mass_floor,
     )
 
-    du_dt = -4.0 * U + (2.0 + eta_r * LPAp) * rho * u_rho + rloop
+    du_dt = -4.0 * U + (2.0 + eta_r) * rho * u_rho + rloop
     return du_dt
 
 
-def flow_rhs_w(t_phys, W, grid, warn_on_tachyon=False, scheme="upwind"):
+def flow_rhs_w(t_phys, W, grid, warn_on_tachyon=False, scheme="upwind",
+               *, truncation="lpa-prime", eta=None):
     """Return dw/dt for u = u_tree_exact(t,rho) + w."""
     w_rho, w_rhorho = grid.derivatives(W, scheme=scheme)
     rho = grid.RHO
@@ -153,11 +157,11 @@ def flow_rhs_w(t_phys, W, grid, warn_on_tachyon=False, scheme="upwind"):
     u_rho = ut_rho + w_rho
     u_rhorho = ut_rhorho + w_rhorho
 
-    eta_r = eta_rho(t_phys)
+    eta_r = evaluate_eta(t_phys, rho, truncation) if eta is None else eta
 
     rloop = _rloop_from_derivs(t_phys, rho, u_rho, u_rhorho, warn_on_tachyon=warn_on_tachyon)
 
     F_tree = eta_r * rho * ut_rho
 
-    dw_dt = F_tree - 4.0 * W + (2.0 + eta_r * LPAp) * rho * w_rho + rloop
+    dw_dt = F_tree - 4.0 * W + (2.0 + eta_r) * rho * w_rho + rloop
     return dw_dt

@@ -1,3 +1,11 @@
+"""Thermal integrals with optional broadcastable x_min=p_min/T.
+
+Defaults retain the full (numerically truncated at x_max) thermal integral.
+Set litim_boundary=True to add the spatial-Litim lower-boundary term;
+this is a fixed-mass one-loop matching prescription, not a running-mass flow solve.
+Cutoffs at/above x_max return zero (the exponentially suppressed tail is omitted).
+Negative mass squared uses the existing real-part continuation and epsilon gap.
+"""
 import numpy as np
 import torch
 
@@ -5,10 +13,14 @@ import torch
 # ============================================================
 # Finite-temperature helper: high-precision thermal integrals J_B, J_F (singularity-avoiding version)
 # ============================================================
-def J_Bnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
+def J_Bnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0, *, x_min=0.0, litim_boundary=False):
     y2 = np.asarray(y2)
     shape_orig = y2.shape
     y2_flat = y2.ravel()
+    lower = np.broadcast_to(np.asarray(x_min, dtype=float), y2.shape).ravel()
+    if np.any(~np.isfinite(lower)) or np.any(lower < 0) or not np.isfinite(x_max) or x_max <= 0:
+        raise ValueError("Require finite x_min >= 0 and x_max > 0")
+    lower = np.minimum(lower, x_max)
 
     # Gauss-Legendre quadrature nodes and weights
     t, w = np.polynomial.legendre.leggauss(deg)
@@ -22,11 +34,11 @@ def J_Bnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
     mask_neg = ~mask_pos
 
     # ==========================================
-    # Case 1: y2 >= 0 (the usual integration range 0 to x_max)
+    # Case 1: y2 >= 0 (integration range x_min to x_max)
     # ==========================================
     if np.any(mask_pos):
         y2_p = y2_flat[mask_pos].reshape(-1, 1)
-        u_min, u_max = 0.0, np.sqrt(x_max)
+        u_min, u_max = np.sqrt(lower[mask_pos, None]), np.sqrt(x_max)
         
         u = 0.5 * (u_max - u_min) * t + 0.5 * (u_max + u_min)
         weights_u = 0.5 * (u_max - u_min) * w
@@ -47,9 +59,10 @@ def J_Bnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
         y2_n = y2_flat[mask_neg].reshape(-1, 1)
         xc = np.sqrt(-y2_n) # the singular point where E=0
 
-        # --- range 1: from 0 to xc - epsilon ---
-        x_upper = np.maximum(0.0, xc - epsilon)
-        u_min1, u_max1 = 0.0, np.sqrt(x_upper)
+        # --- range 1: from x_min to xc - epsilon ---
+        lo = lower[mask_neg, None]
+        x_upper = np.maximum(lo, np.minimum(xc - epsilon, x_max))
+        u_min1, u_max1 = np.sqrt(lo), np.sqrt(np.maximum(x_upper, 1e-30))
         
         u1 = 0.5 * (u_max1 - u_min1) * t + 0.5 * (u_max1 + u_min1)
         weights_u1 = 0.5 * (u_max1 - u_min1) * w
@@ -62,10 +75,10 @@ def J_Bnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
         # exact real part for bosons: 0.5 * ln(2(1 - cos|E|))
         val_B = np.maximum(2.0 * (1.0 - np.cos(abs_E)), 1e-12)
         integrand1 = x1**2 * 0.5 * np.log(val_B)
-        int1 = np.sum(integrand1 * weights1, axis=1)
+        int1 = np.where((x_upper > lo).ravel(), np.sum(integrand1 * weights1, axis=1), 0.0)
 
         # --- range 2: from xc + alpha*epsilon to x_max ---
-        x_lower = np.minimum(xc + alpha * epsilon, x_max)
+        x_lower = np.maximum(lo, np.minimum(xc + alpha * epsilon, x_max))
         u_min2, u_max2 = np.sqrt(x_lower), np.sqrt(x_max)
         
         u2 = 0.5 * (u_max2 - u_min2) * t + 0.5 * (u_max2 + u_min2)
@@ -82,13 +95,20 @@ def J_Bnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
         # sum range 1 and range 2
         result[mask_neg] = int1 + int2
 
+    if litim_boundary:
+        result += _litim_boundary_np(y2_flat, lower, fermion=False)
+        result = np.where(lower < x_max, result, 0.0)
     return result.reshape(shape_orig)
 
 
-def J_Fnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
+def J_Fnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0, *, x_min=0.0, litim_boundary=False):
     y2 = np.asarray(y2)
     shape_orig = y2.shape
     y2_flat = y2.ravel()
+    lower = np.broadcast_to(np.asarray(x_min, dtype=float), y2.shape).ravel()
+    if np.any(~np.isfinite(lower)) or np.any(lower < 0) or not np.isfinite(x_max) or x_max <= 0:
+        raise ValueError("Require finite x_min >= 0 and x_max > 0")
+    lower = np.minimum(lower, x_max)
 
     t, w = np.polynomial.legendre.leggauss(deg)
     t = t.reshape(1, -1)
@@ -104,7 +124,7 @@ def J_Fnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
     # ==========================================
     if np.any(mask_pos):
         y2_p = y2_flat[mask_pos].reshape(-1, 1)
-        u_min, u_max = 0.0, np.sqrt(x_max)
+        u_min, u_max = np.sqrt(lower[mask_pos, None]), np.sqrt(x_max)
         
         u = 0.5 * (u_max - u_min) * t + 0.5 * (u_max + u_min)
         weights_u = 0.5 * (u_max - u_min) * w
@@ -124,9 +144,10 @@ def J_Fnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
         y2_n = y2_flat[mask_neg].reshape(-1, 1)
         xc = np.sqrt(-y2_n)
 
-        # --- range 1: from 0 to xc - epsilon ---
-        x_upper = np.maximum(0.0, xc - epsilon)
-        u_min1, u_max1 = 0.0, np.sqrt(x_upper)
+        # --- range 1: from x_min to xc - epsilon ---
+        lo = lower[mask_neg, None]
+        x_upper = np.maximum(lo, np.minimum(xc - epsilon, x_max))
+        u_min1, u_max1 = np.sqrt(lo), np.sqrt(np.maximum(x_upper, 1e-30))
         
         u1 = 0.5 * (u_max1 - u_min1) * t + 0.5 * (u_max1 + u_min1)
         weights_u1 = 0.5 * (u_max1 - u_min1) * w
@@ -139,10 +160,10 @@ def J_Fnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
         # exact real part for fermions: 0.5 * ln(2(1 + cos|E|))
         val_F = np.maximum(2.0 * (1.0 + np.cos(abs_E)), 1e-12)
         integrand1 = x1**2 * 0.5 * np.log(val_F)
-        int1 = np.sum(integrand1 * weights1, axis=1)
+        int1 = np.where((x_upper > lo).ravel(), np.sum(integrand1 * weights1, axis=1), 0.0)
 
         # --- range 2: from xc + alpha*epsilon to x_max ---
-        x_lower = np.minimum(xc + alpha * epsilon, x_max)
+        x_lower = np.maximum(lo, np.minimum(xc + alpha * epsilon, x_max))
         u_min2, u_max2 = np.sqrt(x_lower), np.sqrt(x_max)
         
         u2 = 0.5 * (u_max2 - u_min2) * t + 0.5 * (u_max2 + u_min2)
@@ -158,6 +179,9 @@ def J_Fnp(y2, deg=100, x_max=20.0, epsilon=1e-6, alpha=1.0):
 
         result[mask_neg] = int1 + int2
 
+    if litim_boundary:
+        result += _litim_boundary_np(y2_flat, lower, fermion=True)
+        result = np.where(lower < x_max, result, 0.0)
     return result.reshape(shape_orig)
 
 
@@ -216,10 +240,10 @@ def get_leggauss_for(y2, t_base, w_base):
 # supports both y2 >= 0 and y2 < 0
 # ============================================================
 
-def J_B(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
+def J_B(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0, *, x_min=0.0, litim_boundary=False):
     """
     Bosonic thermal integral:
-      J_B(y2) = ∫_0^∞ dx x^2 log(1 - exp(-sqrt(x^2 + y2)))
+      J_B(y2) = ∫_x_min^x_max dx x^2 log(1 - exp(-sqrt(x^2 + y2)))
 
     This implementation uses Gauss-Legendre quadrature after the change of variable
       x = u^2,
@@ -233,6 +257,10 @@ def J_B(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
     y2 = torch.as_tensor(y2)
     shape_orig = y2.shape
     y2_flat = y2.reshape(-1)
+    lower = torch.broadcast_to(torch.as_tensor(x_min, device=y2.device, dtype=y2.dtype), y2.shape).reshape(-1)
+    if not torch.isfinite(lower).all() or (lower < 0).any() or not np.isfinite(x_max) or x_max <= 0:
+        raise ValueError("Require finite x_min >= 0 and x_max > 0")
+    lower = lower.clamp(max=x_max)
 
     device = y2.device
     dtype = y2.dtype
@@ -255,8 +283,8 @@ def J_B(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
     if mask_pos.any():
         y2_p = y2_flat[mask_pos].view(-1, 1)
 
-        # map t in [-1,1] to u in [0, sqrt(x_max)]
-        u_min = zero_t
+        # map t in [-1,1] to u in [sqrt(x_min), sqrt(x_max)]
+        u_min = torch.sqrt(lower[mask_pos].view(-1, 1))
         u_max = torch.sqrt(x_max_t)
 
         u = 0.5 * (u_max - u_min) * t + 0.5 * (u_max + u_min)
@@ -279,10 +307,11 @@ def J_B(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
         y2_n = y2_flat[mask_neg].view(-1, 1)
         xc = torch.sqrt(-y2_n)   # singular point: x^2 + y2 = 0
 
-        # --- Region 1: 0 to xc - epsilon ---
-        x_upper = torch.clamp(xc - epsilon, min=0.0)
-        u_min1 = torch.zeros_like(x_upper)
-        u_max1 = torch.sqrt(x_upper)
+        # --- Region 1: x_min to xc - epsilon ---
+        lo = lower[mask_neg].view(-1, 1)
+        x_upper = torch.maximum(lo, torch.clamp(xc - epsilon, max=x_max))
+        u_min1 = torch.sqrt(lo)
+        u_max1 = torch.sqrt(x_upper.clamp(min=1e-30))
 
         u1 = 0.5 * (u_max1 - u_min1) * t + 0.5 * (u_max1 + u_min1)
         weights_u1 = 0.5 * (u_max1 - u_min1) * w
@@ -296,10 +325,10 @@ def J_B(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
         # Re log(1 - e^{-i|E|}) = 0.5 * log(2(1 - cos|E|))
         val_B = torch.clamp(2.0 * (1.0 - torch.cos(abs_E)), min=eps_E2)
         integrand1 = x1**2 * 0.5 * torch.log(val_B)
-        int1 = torch.sum(integrand1 * weights1, dim=1)
+        int1 = torch.where((x_upper > lo).view(-1), torch.sum(integrand1 * weights1, dim=1), 0.0)
 
         # --- Region 2: xc + alpha*epsilon to x_max ---
-        x_lower = torch.clamp(xc + alpha * epsilon, max=x_max)
+        x_lower = torch.maximum(lo, torch.clamp(xc + alpha * epsilon, max=x_max))
         u_min2 = torch.sqrt(x_lower)
         u_max2 = torch.full_like(u_min2, torch.sqrt(x_max_t))
 
@@ -317,13 +346,16 @@ def J_B(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
 
         result[mask_neg] = int1 + int2
 
+    if litim_boundary:
+        result = result + _litim_boundary_torch(y2_flat, lower, fermion=False)
+        result = torch.where(lower < x_max, result, 0.0)
     return result.reshape(shape_orig)
 
 
-def J_F(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
+def J_F(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0, *, x_min=0.0, litim_boundary=False):
     """
     Fermionic thermal integral:
-      J_F(y2) = ∫_0^∞ dx x^2 log(1 + exp(-sqrt(x^2 + y2)))
+      J_F(y2) = ∫_x_min^x_max dx x^2 log(1 + exp(-sqrt(x^2 + y2)))
 
     This implementation uses Gauss-Legendre quadrature after the change of variable
       x = u^2,
@@ -336,6 +368,10 @@ def J_F(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
     y2 = torch.as_tensor(y2)
     shape_orig = y2.shape
     y2_flat = y2.reshape(-1)
+    lower = torch.broadcast_to(torch.as_tensor(x_min, device=y2.device, dtype=y2.dtype), y2.shape).reshape(-1)
+    if not torch.isfinite(lower).all() or (lower < 0).any() or not np.isfinite(x_max) or x_max <= 0:
+        raise ValueError("Require finite x_min >= 0 and x_max > 0")
+    lower = lower.clamp(max=x_max)
 
     device = y2.device
     dtype = y2.dtype
@@ -358,7 +394,7 @@ def J_F(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
     if mask_pos.any():
         y2_p = y2_flat[mask_pos].view(-1, 1)
 
-        u_min = zero_t
+        u_min = torch.sqrt(lower[mask_pos].view(-1, 1))
         u_max = torch.sqrt(x_max_t)
 
         u = 0.5 * (u_max - u_min) * t + 0.5 * (u_max + u_min)
@@ -380,10 +416,11 @@ def J_F(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
         y2_n = y2_flat[mask_neg].view(-1, 1)
         xc = torch.sqrt(-y2_n)
 
-        # --- Region 1: 0 to xc - epsilon ---
-        x_upper = torch.clamp(xc - epsilon, min=0.0)
-        u_min1 = torch.zeros_like(x_upper)
-        u_max1 = torch.sqrt(x_upper)
+        # --- Region 1: x_min to xc - epsilon ---
+        lo = lower[mask_neg].view(-1, 1)
+        x_upper = torch.maximum(lo, torch.clamp(xc - epsilon, max=x_max))
+        u_min1 = torch.sqrt(lo)
+        u_max1 = torch.sqrt(x_upper.clamp(min=1e-30))
 
         u1 = 0.5 * (u_max1 - u_min1) * t + 0.5 * (u_max1 + u_min1)
         weights_u1 = 0.5 * (u_max1 - u_min1) * w
@@ -397,10 +434,10 @@ def J_F(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
         # Re log(1 + e^{-i|E|}) = 0.5 * log(2(1 + cos|E|))
         val_F = torch.clamp(2.0 * (1.0 + torch.cos(abs_E)), min=eps_E2)
         integrand1 = x1**2 * 0.5 * torch.log(val_F)
-        int1 = torch.sum(integrand1 * weights1, dim=1)
+        int1 = torch.where((x_upper > lo).view(-1), torch.sum(integrand1 * weights1, dim=1), 0.0)
 
         # --- Region 2: xc + alpha*epsilon to x_max ---
-        x_lower = torch.clamp(xc + alpha * epsilon, max=x_max)
+        x_lower = torch.maximum(lo, torch.clamp(xc + alpha * epsilon, max=x_max))
         u_min2 = torch.sqrt(x_lower)
         u_max2 = torch.full_like(u_min2, torch.sqrt(x_max_t))
 
@@ -418,4 +455,36 @@ def J_F(y2, t, w, x_max=20.0, epsilon=1e-6, alpha=1.0):
 
         result[mask_neg] = int1 + int2
 
+    if litim_boundary:
+        result = result + _litim_boundary_torch(y2_flat, lower, fermion=True)
+        result = torch.where(lower < x_max, result, 0.0)
     return result.reshape(shape_orig)
+
+# Integration-by-parts lower-boundary term for the spatial Litim regulator.
+# With fixed mass, J(a) + a^3 L(a)/3 = -integral_a^infinity x^4 n_B/E / 3
+# for bosons (the fermionic sign is reversed inside J_F).
+# x_max is a numerical truncation; the exponentially small upper tail is omitted.
+def _litim_boundary_np(y2, a, *, fermion):
+    e2 = a*a + y2
+    energy = np.sqrt(np.maximum(e2, 1e-12))
+    phase = np.sqrt(np.maximum(-e2, 1e-12))
+    if fermion:
+        real_log = np.log1p(np.exp(-energy))
+        continued_log = 0.5*np.log(np.maximum(2*(1+np.cos(phase)), 1e-12))
+    else:
+        real_log = np.log(-np.expm1(-energy))
+        continued_log = 0.5*np.log(np.maximum(2*(1-np.cos(phase)), 1e-12))
+    return a**3/3 * np.where(e2 >= 0, real_log, continued_log)
+
+
+def _litim_boundary_torch(y2, a, *, fermion):
+    e2 = a*a + y2
+    energy = torch.sqrt(e2.clamp(min=1e-12))
+    phase = torch.sqrt((-e2).clamp(min=1e-12))
+    if fermion:
+        real_log = torch.log1p(torch.exp(-energy))
+        continued_log = 0.5*torch.log((2*(1+torch.cos(phase))).clamp(min=1e-12))
+    else:
+        real_log = torch.log(-torch.expm1(-energy))
+        continued_log = 0.5*torch.log((2*(1-torch.cos(phase))).clamp(min=1e-12))
+    return a**3/3 * torch.where(e2 >= 0, real_log, continued_log)

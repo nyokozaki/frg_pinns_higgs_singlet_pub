@@ -18,9 +18,10 @@ FRG-time convention (shared with frg_pinns_higgs_singlet):
 import numpy as np
 
 from perturbation.config_params import k_IR, t_range, finite_T
-from perturbation.rges import make_running_couplings
+from perturbation.rges import PARAM_ORDER, extend_running_couplings, make_running_couplings, solve_rge
 
-rc = make_running_couplings(mu0=k_IR, mu_end=2000.0)
+_reference_rc = make_running_couplings(mu0=k_IR, mu_end=2000.0)
+rc = _reference_rc
 
 _tuv = 0.0
 _trge = np.log(k_IR) + (-t_range) + _tuv
@@ -40,12 +41,17 @@ print('finite_T=', finite_T)
 tree_params = [aH, aS, lamH, lamS, lamHS]
 
 
+def configure_ir_scale(mu_min):
+    """Set the lower RGE endpoint for the fixed UV benchmark."""
+    global rc
+    rc = extend_running_couplings(_reference_rc, mu_min, solve_rge, PARAM_ORDER)
+
+
 def _rge_t_from_phys_t(t_phys):
     t_phys_arr = np.asarray(t_phys, dtype=float)
     t_rge = np.log(k_IR) + (-t_range) + t_phys_arr
-    t_min = rc["t_min"]
-    t_rge = np.maximum(t_rge, t_min + 1e-8)
-    return t_rge
+    edge_offset = 1e-8 if rc is _reference_rc else 0.
+    return np.maximum(t_rge, rc["t_min"] + edge_offset)
 
 
 def get_running_couplings(t_phys):

@@ -3,9 +3,8 @@ import torch.nn as nn
 #import numpy as np
 #import torch.autograd as autograd
 
-from perturbation.config_params import tau_uv, finite_T
+from perturbation import config_params as physics
 from running_couplings import tree_params
-[aH,lamH] = tree_params
 
 # ============================================================
 #  Higgs + Yukawa + gauge system (no singlet), rho = |H|^2/k^2
@@ -14,6 +13,7 @@ from running_couplings import tree_params
 # ============================================================
 
 def u_tree_exact(t_phys, rho_phys):
+    aH, lamH = tree_params
     muH2_t = aH * torch.exp(-2.0 * t_phys)
 
     return (
@@ -189,9 +189,10 @@ class WrappedPotentialNet(nn.Module):
         N_r  = out[:, 1:2]
         N_rr = out[:, 2:3]
 
+        aH, lamH = tree_params
         muH2_t = aH * torch.exp(-2.0 * t_phys)
 
-        if finite_T:
+        if physics.finite_T:
             kh1, kh2 = 1.0, 1.0
         else:
             kh1, kh2 = 0.8, 1.2
@@ -204,10 +205,10 @@ class WrappedPotentialNet(nn.Module):
         ur_tree  = muH2_t * kh1 + 2.0 * lamH * rho_phys * kh2
         urr_tree = 2.0 * lamH * kh2
 
-        tau = tau_uv * torch.exp(-t_phys)
+        tau = physics.tau_uv * torch.exp(-t_phys)
         _kh = 0.2
 
-        if finite_T:
+        if physics.finite_T:
             u_th = _kh * rho_phys * tau**2
             ur_th = _kh * (tau**2)
         else:

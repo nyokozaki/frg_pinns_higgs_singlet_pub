@@ -470,3 +470,39 @@ def make_running_couplings(mu0=150.0, mu_end=2000.0, init=None,
         rc[f"{name}_mu"] = lambda mu, i=i: vec_mu(mu)[i]
 
     return rc
+
+
+def extend_running_couplings(reference, mu_min, solve, param_order):
+    """Integrate below the reference scale using the existing matched values."""
+    if not 0 < mu_min <= reference["mu0"]:
+        raise ValueError("the lower scale must be positive and at or below the matching scale")
+    if mu_min == reference["mu0"]:
+        return reference
+
+    join = reference["t_min"]
+    t_min = np.log(mu_min)
+    init = dict(zip(param_order, reference["vec"](join), strict=True))
+    lower = solve(mu0=reference["mu0"], mu_end=mu_min, init=init)
+
+    def vec(t):
+        t = np.asarray(t)
+        if np.any(t < t_min):
+            raise ValueError(f"t is below the RGE interpolation range: {t_min}")
+        if np.all(t >= join):
+            return reference["vec"](t)
+        if np.all(t <= join):
+            return lower.sol(t)
+        return np.where(t < join, lower.sol(np.minimum(t, join)),
+                        reference["vec"](np.maximum(t, join)))
+
+    def vec_mu(mu):
+        mu = np.asarray(mu)
+        if np.any(mu <= 0.):
+            raise ValueError("mu must be positive")
+        return vec(np.log(mu))
+
+    rc = dict(reference, t_min=t_min, vec=vec, vec_mu=vec_mu)
+    for i, name in enumerate(param_order):
+        rc[name] = lambda t, i=i: vec(t)[i]
+        rc[f"{name}_mu"] = lambda mu, i=i: vec_mu(mu)[i]
+    return rc

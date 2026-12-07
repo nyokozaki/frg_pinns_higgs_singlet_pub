@@ -1,137 +1,144 @@
 # FRG–PINN for the Higgs–singlet model
 
-Code accompanying the paper
+Code accompanying *Nonperturbative functional renormalization group for Higgs–singlet models with physics-informed neural networks* by Norimi Yokozaki.
 
-> *Nonperturbative functional renormalization group for Higgs–singlet models
-> with physics-informed neural networks*, N. Yokozaki.
+The benchmarks solve the Wetterich flow for the effective potential of the $Z_2$-symmetric real-singlet extension and its Higgs-only reduction. Both the grid and PINN solvers use the matched spatial-Litim UV boundary, with the finite-cutoff vacuum shifts of the mass and quartic couplings and the finite-temperature shell integral. The `lpa-prime` option uses the local static spatial projections of the scalar anomalous dimensions. The `lpa` option sets them to zero. The default UV scale is $k_{\rm UV}=150e^2$ GeV, and the examples use finite IR endpoints of 150 or 100 GeV.
 
-We solve the Wetterich flow equation for the scale-dependent effective potential
-of the $Z_2$-symmetric real-singlet extension of the Standard Model, in the LPA′
-truncation, at zero and finite temperature, **without a polynomial expansion of
-the potential**. The same flow equation is attacked by two independent numerical
-methods:
+| Directory | Entry point |
+| --- | --- |
+| `frg_pinns_higgs_singlet/` | Two-field PINN training, stitched potentials, axis cuts and the $O(3)$ bounce |
+| `frg_pinns_higgs_only/` | Higgs-only PINN training and diagnostics |
+| `frg_discrete/` | Grid benchmarks, including the SciPy and Julia Crank–Nicolson solvers and the Julia Chebyshev cross-check |
+| `tests/` | Numerical and symbolic checks of the UV matching and Litim kernels |
 
-* **`frg_pinns_higgs_singlet/`** — physics-informed neural network (PyTorch): a
-  hybrid tree-level + neural-network ansatz for `u(t, ρ, σ)`, trained by
-  minimizing the PDE residual via automatic differentiation. Multi-block
-  decomposition in RG scale and field space. Includes the `O(3)` bounce-action
-  pipeline of Sec. 6.4.
-* **`frg_discrete/frg_discrete4_main/`** — grid-based Jacobian-free
-  Newton–Krylov relaxation solver for the same equation (SciPy), used as an
-  independent benchmark.
+## Installation
 
-Each method has a **singlet-free (Higgs-only) reduction** used for the
-cross-check of Secs. 4.3 / 6.1:
-
-* **`frg_pinns_higgs_only/`** — PINN, Higgs + external gauge/top only.
-* **`frg_discrete/frg_higgs_only/`** — grid solver, Higgs-only.
-
-`frg_discrete/frg_discrete/` holds the physics modules (`flow_equation.py`,
-`grid_fd.py`, `running_couplings.py`, `seed_potential.py`, `perturbation/`)
-shared by the two grid solvers via their `_pathsetup.py`.
-
-## Install
+Keep the directory structure so the PINNs can import the Litim routines shared with the grid solvers. Use Python 3.11 or later.
 
 ```bash
-pip install -r requirements.txt          # torch, numpy, scipy, matplotlib
-pip install cosmoTransitions              # only for the bounce action (Sec. 6.4)
+python -m pip install -r requirements.txt
 ```
 
-Python 3.11, PyTorch 2.1 (CUDA). `device = "cuda"` is the default in every
-`hyperparams.py`; set it to `"cpu"` there if needed.
+The PINN training examples use CUDA. Install a CUDA-enabled PyTorch build for GPU training or pass `--device cpu` to use the CPU. The Julia benchmark commands require `julia` on `PATH` and use Julia standard libraries. The bounce plot requires `cosmoTransitions`, which can be installed with `python -m pip install cosmoTransitions`.
 
-## Benchmark point
+## Grid benchmarks
 
-| | value |
-|---|---|
-| IR / UV scale | `k_IR = 150 GeV`, `Λ = k_UV = k_IR e^{2} ≈ 1108 GeV`, RG-time range `t ∈ [-2, 0]` |
-| Higgs sector (fixed by data) | `m_h = 125.2 GeV`, `v = 246.2 GeV` → `λ_H^tree = m_h²/2v² ≈ 0.129`, `μ_H²^tree = -m_h²/2` |
-| Singlet sector (benchmark) | `λ_S^tree = 0.27`, `λ_HS^tree = 1.0`, `μ_S²^tree = -(90 GeV)²` |
-| Gauge / top at `k_IR` | `g1, g2, g3, y_t ≈ 0.358, 0.649, 1.176, 0.9` |
-| Temperatures | `T = 100 GeV` and `T = 200 GeV` |
-
-The one-loop Coleman–Weinberg matching at `k_IR` and the two-loop RGE running to
-`Λ` are in `perturbation/` (`rges.py`, checked against PyR@TE3). The couplings
-at `k_IR` and `Λ` are Table 1 of the paper.
-
-## Trained weights
-
-The trained network snapshots are attached to the GitHub **Release** of this
-repository (they are too large to commit):
-
-| file | contents |
-|---|---|
-| `T100data.zip` | 1D slices at `T = 100 GeV`: `data_UV/` (ρ) + `data_sigma/` (σ) + the `hyperparams.py` and `perturbation/config_params.py` used |
-| `T200data.zip` | 1D slices at `T = 200 GeV`, same layout |
-| `T1002Ddata.zip` | preliminary 2D network at `T = 100 GeV` (`data_UV_2D/`), input to the bounce/vacuum-line result; reuses the `T=100` config |
-
-To use a snapshot, unzip it inside `frg_pinns_higgs_singlet/` — it drops the
-`data_*` directories in place together with the exact `hyperparams.py` /
-`perturbation/config_params.py` for that run (the temperature is set by
-`config_params.py::T_RAW`). Then run the plot-only pipeline (below).
-
-## Reproducing the results
-
-### PINN (`frg_pinns_higgs_singlet/`)
+Run these commands from the repository root. A small SciPy example generates a solution array and a PDF.
 
 ```bash
-# train (resumes from checkpoints; safe to re-run after interruption)
-python run_pinn_pipeline.py                 # ρ + σ 1D slices, 10^4 epochs/block
-python train_networks.py 2D --round 1 --epochs 10000   # full 2D grid of blocks
-
-# plot only, from an unzipped snapshot
-python run_pinn_pipeline.py --plot-only
-
-# O(3) bounce on the 2D potential (Sec. 6.4)
-python bounce_action.py --T 100
-python plot_vacuum_line_bounce.py --T 100
+python frg_discrete/plot_matched_benchmarks.py higgs --temperature 200 \
+    --n-field 21 --n-t 40 --figure-dir figures
 ```
 
-`hyperparams.py` holds every loss weight; it is read live, so edits only affect
-processes started afterwards. Architecture: `my_networks.py::BaseNet`
-(stem MLP `3×160`, `u`/`ρ`/`σ` branches, mixed branch `2×320`, SiLU,
-zero-initialized heads, ≈ `3.9e5` parameters/block). Appendix A of the paper
-tabulates the full hyperparameter set.
-
-### PINN Higgs-only (`frg_pinns_higgs_only/`)
+For the four-panel grid benchmarks, generate both IR endpoints first. The Julia marching outputs are saved in `frg_discrete/results_appendix_def/julia_march/`. The 100 GeV endpoint uses 91 points in each field direction and 97 time steps by default.
 
 ```bash
-python train_networks.py rho --epochs 10000                 # with the soft penalty
-python train_networks.py rho --epochs 10000 --no-loss-ext    # without it
-python compare_ext_noext.py                                  # Fig. pinn_higgs_only_ext_vs_noext
+for model in higgs singlet; do
+    for temperature in 100 200; do
+        python frg_discrete/plot_matched_benchmarks.py "$model" \
+            --julia --temperature "$temperature" --n-field 41 --n-t 80
+        python frg_discrete/plot_matched_benchmarks.py "$model" \
+            --julia --temperature "$temperature" --k-ir 100
+    done
+done
+python frg_discrete/plot_matched_benchmarks.py higgs --julia --k-ir 100 \
+    --compare --figure-dir figures
+for temperature in 100 200; do
+    python frg_discrete/plot_matched_benchmarks.py singlet --julia \
+        --temperature "$temperature" --k-ir 100 --compare --figure-dir figures
+done
 ```
 
-### Grid solver (`frg_discrete/frg_discrete4_main/`)
+The two-field global Newton solve is in `frg_discrete/frg_discrete4_main/sciml/solve.jl`. Use `prepare_case.py --out` in the same directory to export a SciPy marching result and `check_results.py --out` to compare the Julia output against it. The tensor-product Chebyshev comparison uses the 100 GeV-temperature Julia marching output at $k_{\rm IR}=150$ GeV as its reference. Run the following after generating the grid benchmarks.
 
 ```bash
-python relax_tree.py --n-rho 41 --n-sigma 41 --n-t 100       # tree-only: exact block solve
-python relax_full.py --n-rho 21 --n-sigma 21 --n-t 40 --maxiter 100   # full flow: Newton–Krylov
-bash run_all_relax.sh                                        # the 8 runs of Table (relax)
-python plot_t200_full.py                                     # benchmark slice figure
+mkdir -p figures
+python frg_discrete/frg_discrete4_main/sciml/spectral.py \
+    --out frg_discrete/results_appendix_def/chebyshev_T100 \
+    --case 25 80 --plot-case 25 80 --figure figures/chebyshev_vs_cn_T100.pdf
 ```
 
-### Grid solver Higgs-only (`frg_discrete/frg_higgs_only/`)
+## Higgs-only PINN
+
+The benchmark PINN objective combines the PDE residual, derivative consistency, UV and inter-block boundary conditions, and overlap losses. This objective is used for both PINN models below.
+
+The examples use 6,000 epochs per block, uniform RG-time sampling and four Higgs field windows at $k_{\rm IR}=150$ GeV or eight at $100$ GeV. Each model has two RG-time blocks.
 
 ```bash
-python relax_full.py --n-rho 21 --n-t 40 --maxiter 100
-python plot_t200_ring_compare.py                             # Fig. higgs_only_discrete_T200
+cd frg_pinns_higgs_only
+for ir in 150 100; do
+    blocks=4
+    if [ "$ir" = 100 ]; then blocks=8; fi
+    for temperature in 100 200; do
+        tag="litim_kIR${ir}_T${temperature}"
+        python train_networks.py rho --k-ir "$ir" --temperature "$temperature" \
+            --truncation lpa-prime --n-rho-blocks "$blocks" --t-sampling uniform \
+            --epochs 6000 --device cuda --tag "$tag"
+        MPLBACKEND=Agg python show_UV1D.py --device cpu --tag "$tag"
+    done
+done
+cd ..
 ```
 
-## Figure → code map
+Each `data_UV_<tag>/` contains a `run_config.json`, model weights, checkpoints and loss histories. The plotting command writes `potential.png`, `losses.png`, `residual.png` and `residual_slices.png` there. Resume training with the same tag and run settings.
 
-| paper figure | folder / entry point |
-|---|---|
-| `pinn_{rho,sigma}_slice_T{100,200}`, `pinn_training_history_rho_T200` | `frg_pinns_higgs_singlet/` — unzip snapshot, `run_pinn_pipeline.py --plot-only` (or `show_UV1D.py` / `show_1D_sigma.py`) |
-| `pinn_higgs_only_ext_vs_noext` | `frg_pinns_higgs_only/compare_ext_noext.py` |
-| `pinn_vacuum_line_T100`, `S_3(T)/T` | `frg_pinns_higgs_singlet/bounce_action.py` → `plot_vacuum_line_bounce.py` (2D snapshot) |
-| `relax_benchmark_T{100,200}`, Table (relax) | `frg_discrete/frg_discrete4_main/` — `run_all_relax.sh`, then `plot_t200*.py` |
-| `higgs_only_discrete_T200` | `frg_discrete/frg_higgs_only/plot_t200_ring_compare.py` |
-| `mynet` | schematic of `BaseNet`, hand-drawn (no script) |
+`--no-loss-ext` is accepted for compatibility with earlier training commands. The matched Higgs-only solver always omits the extra coupling penalties.
 
-Note: some plot scripts and `run_all_relax.sh` refer to slightly different
-`results/*.npz` filenames; adjust the `--out` names or the paths at the top of
-the plot scripts to match. All of the physics is in the scripts as shipped.
+## Higgs–singlet PINN and bounce
+
+The two-field benchmarks use two RG-time blocks, uniform RG-time sampling and $k_{\rm IR}=150$ GeV. The $4\times4$ grid uses 6,000 FRG steps per block. The $3\times3$ grid uses 2,000 steps of perturbative pretraining followed by 5,000 FRG steps per block.
+
+```bash
+cd frg_pinns_higgs_singlet
+for temperature in 100 200; do
+    direct_dir="data_UV_2D_litim_T${temperature}.0_lpa-prime_4x4_tuniform"
+    pretrain_dir="data_UV_2D_litim_T${temperature}.0_lpa-prime_3x3_tuniform_pretrain2000"
+    python train_networks.py 2D --k-ir 150 --temperature "$temperature" \
+        --truncation lpa-prime --n-rho-blocks 4 --n-sigma-blocks 4 \
+        --t-sampling uniform --epochs 6000 --device cuda --out-dir "$direct_dir"
+    python train_networks.py 2D --k-ir 150 --temperature "$temperature" \
+        --truncation lpa-prime --n-rho-blocks 3 --n-sigma-blocks 3 \
+        --t-sampling uniform --pretrain-epochs 2000 --epochs 5000 \
+        --device cuda --out-dir "$pretrain_dir"
+    for data_dir in "$direct_dir" "$pretrain_dir"; do
+        MPLBACKEND=Agg python show_UV2D.py --device cpu --data-dir "$data_dir" \
+            --out-dir "../figures/$data_dir"
+    done
+done
+cd ..
+```
+
+The `litim_settings.json` records the temperature, truncation, IR endpoint, field grid, RG-time sampling and pretraining settings. Repeat the training command with the same settings and epoch count to resume. Use a fresh output directory for a new run. To inspect pretraining by itself, run the $3\times3$ command with `--epochs 0` and a separate `--out-dir`. Run `python compare_pretrained_potential.py --data-dir <run-directory>` from `frg_pinns_higgs_singlet/` to save the comparison PDF and error CSV in that directory.
+
+The $T=100$ GeV continuation in the paper runs another 5,000 FRG steps per block, with a new SOAP schedule starting at $3\times10^{-4}$. Additional training uses a POSIX file lock. Run these commands from the repository root.
+
+```bash
+first_run=frg_pinns_higgs_singlet/data_UV_2D_litim_T100.0_lpa-prime_3x3_tuniform_pretrain2000
+continued_run="${first_run}_add5000"
+python frg_pinns_higgs_singlet/train_networks.py 2D \
+    --continue-from "$first_run" --out-dir "$continued_run" \
+    --epochs 5000 --continue-lr 3e-4 --device cuda
+MPLBACKEND=Agg python frg_pinns_higgs_singlet/show_UV2D.py \
+    --data-dir "$continued_run" --device cpu --out-dir figures/pinn_T100_add5000
+python frg_pinns_higgs_singlet/plot_litim_bounce.py \
+    --data-dir "$continued_run" --out figures/pinn_bounce_T100_litim_kIR150.pdf \
+    --potential-out figures/pinn_potential_T100_litim_kIR150.pdf
+```
+
+The continuation writes its checkpoints and settings to the output directory. Repeat the same command to resume. The bounce script refines the PINN trajectory by solving the coupled radial equations and reports the barrier height and $S_3/T$ for the PINN and Arnold–Espinosa potentials.
+
+This source checkout contains no trained weights or precomputed benchmark arrays. Train the models and run the solvers above to generate the data.
+
+## Verification
+
+```bash
+python -m pip install sympy mpmath
+python tests/verify_vacuum_matching.py
+python tests/verify_thermal_cutoffs.py
+python tests/verify_discrete_appendix_def.py
+python tests/verify_2d_pretraining.py
+```
 
 ## License
 
-MIT — see `LICENSE`.
+MIT. See [LICENSE](LICENSE) for the terms and the SOAP optimizer attribution.

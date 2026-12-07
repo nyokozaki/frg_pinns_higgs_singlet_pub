@@ -27,7 +27,7 @@ the equation satisfied by w = u - u_tree is
     dw/dt = F_tree(t,rho,sigma) - 4w + (2+eta_rho)*rho*w_rho
             + (2+eta_sigma)*sigma*w_sigma + rloop(masses from u_tree+w, t)
 
-    F_tree = eta_rho(t)*rho*u_tree_rho + eta_sigma(t)*sigma*u_tree_sigma
+    F_tree = eta_rho(t,rho,sigma)*rho*u_tree_rho + eta_sigma(t,rho,sigma)*sigma*u_tree_sigma
 
 (the u_tree piece "-4u_tree+2rho*u_tree_rho+2sigma*u_tree_sigma-du_tree/dt"
 vanishes identically, so only the eta-generated terms remain). Since eta_rho,
@@ -46,36 +46,26 @@ import numpy as np
 
 from perturbation.config_params import tau_uv, finite_T
 from running_couplings import get_running_couplings
-from seed_potential import aH, aS, lamH, lamS, lamHS
+from seed_potential import aH, aS, lamH, lamS, lamHS, tree_spectrum
+from litim_eta import two_field_eta
 
 kloop = 1.0 / (12.0 * np.pi ** 2)
 NGS = 3.0
-LPAp = 1.0
 EPS = 1e-10
 
 
-def eta_rho(t_phys):
-    g1, g2, yt, _, _ = get_running_couplings(t_phys)
-    gamma = (1.0 / (16.0 * np.pi ** 2)) * (
-        3.0 * yt ** 2 - 3.0 * g1 ** 2 / 4.0 - 9.0 * g2 ** 2 / 4.0
-    )
-    return 2.0 * gamma
+def evaluate_eta(t_phys, rho, sigma, truncation="lpa-prime"):
+    """Evaluate the truncation's anomalous dimensions on the given background."""
+    if truncation == "lpa":
+        return (0.0, 0.0)
+    if truncation != "lpa-prime":
+        raise ValueError(f"unknown truncation: {truncation}")
+    tau = tau_uv*np.exp(-t_phys) if finite_T else 0.
+    return two_field_eta(rho, sigma, *tree_spectrum(t_phys, rho, sigma), tau)
 
 
-def eta_sigma(t_phys):
-    _, _, _, lamS_t, lamHS_t = get_running_couplings(t_phys)
-    # gamma_S from PyR@TE3 for this model (matches frg_pinn.tex Sec. 2.3 and the
-    # PINN get_eta_sigma in frg_pinns_higgs_singlet/FRG_residual.py):
-    #   gamma_S = (16 pi^2)^-2 (lambda_HS^2 + 3 lambda_S^2),  eta_S = 2 gamma_S.
-    # Runs before 2026-09 used (18 lamS^2 + 2 lamHS^2) -- the 1-loop beta_lamS
-    # coefficient reused as a proxy; eta_S ~ 1e-4 either way and its effect on the
-    # flow is ~1e-5.
-    gamma = (1.0 / (16.0 * np.pi ** 2)) ** 2 * (3.0 * lamS_t ** 2 + 1.0 * lamHS_t ** 2)
-    return 2.0 * gamma
-
-
-def _coth(x, eps=0.0):
-    return np.cosh(x) / (np.sinh(x) + eps)
+def _coth(x):
+    return 1.0 / np.tanh(x)
 
 
 def _inv_sqrt(m2, floor=EPS):
@@ -220,7 +210,7 @@ def _rloop_from_derivs(t_phys, rho, sigma, u_rho, u_sigma, u_rhorho, u_sigmasigm
 
 
 def flow_rhs(t_phys, U, grid, warn_on_tachyon=False, scheme="upwind", disc_delta=0.0, disc_cut=0.0,
-             mass_floor=0.0):
+             mass_floor=0.0, *, truncation="lpa-prime", eta=None):
     """
     Return du/dt(t_phys, rho, sigma) over the whole grid (a 2D array of
     grid.shape); integrates the full u directly.
@@ -239,8 +229,7 @@ def flow_rhs(t_phys, U, grid, warn_on_tachyon=False, scheme="upwind", disc_delta
     rho = grid.RHO
     sigma = grid.SIGMA
 
-    eta_r = eta_rho(t_phys)
-    eta_s = eta_sigma(t_phys)
+    eta_r, eta_s = evaluate_eta(t_phys, rho, sigma, truncation) if eta is None else eta
 
     rloop = _rloop_from_derivs(
         t_phys, rho, sigma, u_rho, u_sigma, u_rhorho, u_sigmasigma, u_rhosigma,
@@ -250,15 +239,16 @@ def flow_rhs(t_phys, U, grid, warn_on_tachyon=False, scheme="upwind", disc_delta
 
     du_dt = (
         -4.0 * U
-        + (2.0 + eta_r * LPAp) * rho * u_rho
-        + (2.0 + eta_s * LPAp) * sigma * u_sigma
+        + (2.0 + eta_r) * rho * u_rho
+        + (2.0 + eta_s) * sigma * u_sigma
         + rloop
     )
 
     return du_dt
 
 
-def flow_rhs_w(t_phys, W, grid, warn_on_tachyon=False, scheme="upwind"):
+def flow_rhs_w(t_phys, W, grid, warn_on_tachyon=False, scheme="upwind",
+               *, truncation="lpa-prime", eta=None):
     """
     Return dw/dt for u = u_tree_exact(t,rho,sigma) + w.
 
@@ -281,8 +271,7 @@ def flow_rhs_w(t_phys, W, grid, warn_on_tachyon=False, scheme="upwind"):
     u_sigmasigma = ut_sigmasigma + w_sigmasigma
     u_rhosigma = ut_rhosigma + w_rhosigma
 
-    eta_r = eta_rho(t_phys)
-    eta_s = eta_sigma(t_phys)
+    eta_r, eta_s = evaluate_eta(t_phys, rho, sigma, truncation) if eta is None else eta
 
     rloop = _rloop_from_derivs(
         t_phys, rho, sigma, u_rho, u_sigma, u_rhorho, u_sigmasigma, u_rhosigma,
@@ -294,8 +283,8 @@ def flow_rhs_w(t_phys, W, grid, warn_on_tachyon=False, scheme="upwind"):
     dw_dt = (
         F_tree
         - 4.0 * W
-        + (2.0 + eta_r * LPAp) * rho * w_rho
-        + (2.0 + eta_s * LPAp) * sigma * w_sigma
+        + (2.0 + eta_r) * rho * w_rho
+        + (2.0 + eta_s) * sigma * w_sigma
         + rloop
     )
 

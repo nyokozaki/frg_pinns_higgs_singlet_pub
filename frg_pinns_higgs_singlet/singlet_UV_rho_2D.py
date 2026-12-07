@@ -1,10 +1,11 @@
 import gc
+import json
 import os
+from dataclasses import replace
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import torch
-import torch.nn as nn
-import torch.optim as optim
 import numpy as np
-import torch.autograd as autograd
 
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from savon import SOAP
@@ -30,335 +31,21 @@ set_seed(1234)
 
 model_compile = False
 
-from perturbation.config_params import finite_T
-from running_couplings import tree_params
 
 from my_networks import BaseNet, WrappedPotentialNet
+from litim_matching import LitimMatching
 from loss_basics import loss_bc, loss_bc0, loss_interface_overlap, loss_pde
-from loss_extensions import loss_sign_and_mag_couplings
+from perturbative_pretraining import pretrain_block
 
 
 _epoch_ratio = 0.0
-# ============================================================
-# training helpers
-# ============================================================
-def train_one_block_joint(
-    model,
-    n_epochs,
-    n_res,
-    base_lr,
-    loop=1.0,
-    model_prev=None,
-    model_left=None,
-    rho_ov_min=None,
-    rho_ov_max=None,
-    t_min=None,
-    t_max=None,
-    sigma_min=0.0,
-    sigma_max=0.5,
-    n_bc=0,
-    n_interface=500,
-    w_pde=1.0,
-    w_bc=1.0,
-    w_overlap=1.0,
-    w_weak=1.0,       
-    w_consist=1.0,  # weight of the consistency loss
-    w_sign=1000.0,
-    save_name_model="model.pt",
-    save_name_hist="history.npy",
-    save_name_ckpt="checkpoint.pt",
-    resume_ckpt=None,
-    ckpt_every=200
-):
-
-    history = []
-    start_epoch = 0
-
-    optimizer = SOAP(model.parameters(), lr=base_lr)
-    scheduler = CosineAnnealingLR(
-        optimizer,
-        T_max=n_epochs,
-        eta_min=hp.eta_min
-    )
-    #eta_min = 3e-8
-
-    if hp.non_resume:
-        resume_ckpt = None
-
-    if resume_ckpt is not None and os.path.exists(resume_ckpt):
-        ckpt = torch.load(resume_ckpt, map_location=device)
-        model.load_state_dict(ckpt["model_state_dict"])
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        start_epoch = int(ckpt["epoch"]) + 1
-        history = ckpt.get("history", [])
-
-        if "n_epochs" in ckpt and ckpt["n_epochs"] != n_epochs:
-            print(f"Warning: checkpoint n_epochs={ckpt['n_epochs']} != current n_epochs={n_epochs}")
-
-        print(f"Resume from epoch {start_epoch}/{n_epochs}: {resume_ckpt}")
-
-    #warmup_epochs = max(1, int(0.03 * n_epochs))
-
-    '''
-    import weekpinns as wpn
-    vpinn_deg = 10
-    N_t, N_r, N_s = 2, 2, 2 
-
-    vpinn_configs = []
-    for nt in range(N_t + 1):
-        for nr in range(N_r + 1):
-            for ns in range(N_s + 1):
-                # whether to include (0,0,0) is a matter of taste
-                if (nt, nr, ns) != (0, 0, 0):
-                    vpinn_configs.append((nt, nr, ns))
-
-    t_in_w, rho_in_w, sig_in_w, W_3d_w, Fa_list_w, dFa_dt_w, dFa_drho_w, dFa_dsigma_w = wpn.setup_weak_pinn(
-        deg=vpinn_deg,
-        t_min=model.T_min, t_max=model.T_max,
-        rho_min=model.Rho_min, rho_max=model.Rho_max,
-        sigma_min=model.Sigma_min, sigma_max=model.Sigma_max,
-        configs=vpinn_configs,
-        device=device
-    )
-    '''
-
-    def compute_losses():
-
-        L_pde, L_consist = loss_pde(model, n_res, loop, _epoch_ratio)
-        
-        if model_prev is None:
-            L_bc = loss_bc0(model, int(1.0 * n_bc))
-        else:
-            L_bc = loss_bc(model, model_prev, n_bc)
-
-        if model_left is not None and rho_ov_min is not None and rho_ov_max is not None:
-            L_overlap = loss_interface_overlap(
-                model_left, model, rho_ov_min, rho_ov_max, t_min, t_max, sigma_min, sigma_max, n_interface
-            )
-        else:
-            L_overlap = torch.tensor(0.0, device=device)
-
-        L_sign, L_mag = loss_sign_and_mag_couplings(model, n_samp=int(1024), rho_cut=None, sigma_cut=None, margin=1e-8)
-        #L_sign = torch.tensor(0.0, device=device)
-        #L_mag = torch.tensor(0.0, device=device)
-        
-        #w_weak = 0
-        L_weak = torch.tensor(0.0, device=device)
-        '''
-        if w_weak > 0.0:
-            L_weak = wpn.loss_weak(model, t_in_w, rho_in_w, sig_in_w, W_3d_w, Fa_list_w, dFa_dt_w, dFa_drho_w, dFa_dsigma_w, loop, epoch_ratio)
-        else:
-            L_weak = torch.tensor(0.0, device=device)
-        '''
-        
-        loss = (
-            w_pde * L_pde
-            + w_consist * L_consist  
-            + w_bc * L_bc
-            + w_overlap * L_overlap
-            + hp.w_sign * L_sign
-            + hp.w_mag * L_mag
-            + w_weak * L_weak 
-        )
-
-        return loss, L_pde, L_consist, L_bc, L_overlap, L_sign, L_mag, L_weak
-
-    for epoch in range(start_epoch, n_epochs):
-        global _epoch_ratio
-        _epoch_ratio = epoch / n_epochs
-
-        model.train()
-        optimizer.zero_grad()
-
-        lr = optimizer.param_groups[0]["lr"]
-
-        loss, L_pde, L_consist, L_bc, L_overlap, L_sign, L_mag, L_weak = compute_losses()
-        loss.backward()
-        optimizer.step()
-        scheduler.step()
-
-        #if epoch < warmup_epochs:
-        #    scheduler.step()
-        #    lr = base_lr * float(epoch + 1) / float(warmup_epochs)
-        #    for g in optimizer.param_groups:
-        #        g["lr"] = lr
-        #else:
-        #    scheduler.step()
-        #    lr = optimizer.param_groups[0]["lr"]
-
-        history.append([
-            loss.item(),
-            L_pde.item(),
-            L_consist.item(),
-            L_bc.item(),
-            L_overlap.item(),
-            L_sign.item(),
-            L_mag.item(),
-            L_weak.item() 
-        ])
-
-        if (epoch + 1) % 200 == 0 or epoch == start_epoch:
-            print(
-                f"Epoch {epoch+1}, loss = {loss.item():.1e}, "
-                f"loss_pde = {L_pde.item():.1e}, "
-                f"loss_consist = {L_consist.item():.1e}, "
-                f"loss_bc = {L_bc.item():.1e}, "
-                f"loss_ov = {L_overlap.item():.1e}, "
-                f"loss_sign = {L_sign.item():.1e}, "
-                f"loss_mag = {L_mag.item():.1e}, "
-                #f"loss_weak = {L_weak.item():.1e}, " 
-                f"lr={lr:.1e}"
-            )
-
-            #from check_model_predictions import check_model_predictions
-            #check_model_predictions(model, device, tree_params)
-
-        if ((epoch + 1) % ckpt_every == 0) or (epoch + 1 == n_epochs):
-            ckpt = {
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scheduler_state_dict": scheduler.state_dict(),
-                "history": history,
-                "base_lr": base_lr,
-                "n_epochs": n_epochs,
-            }
-            ckpt_dir = os.path.dirname(save_name_ckpt) or "."
-            hist_dir = os.path.dirname(save_name_hist) or "."
-            model_dir = os.path.dirname(save_name_model) or "."
-
-            os.makedirs(ckpt_dir, exist_ok=True)
-            os.makedirs(hist_dir, exist_ok=True)
-            os.makedirs(model_dir, exist_ok=True)
-            
-            torch.save(ckpt, save_name_ckpt)
-            np.save(save_name_hist, np.array(history))
-            print(f"Saved checkpoint to {save_name_ckpt}")
-                
-    
-
-
-    mag_lower_org_rho = hp.c_mag_lower_rho
-    mag_upper_org_rho = hp.c_mag_upper_rho
-    mag_lower_org_sigma = hp.c_mag_lower_sigma
-    mag_upper_org_sigma = hp.c_mag_upper_sigma
-    w_sign_org = hp.w_sign
-
-    #hp.w_sign = 1.0
-    
-
-    # freeze the lr at the value it had when the scheduled epochs finished
-    final_lr = optimizer.param_groups[0]["lr"]
-    for g in optimizer.param_groups:
-        g["lr"] = final_lr
-
-    extra_block_size = 100
-    max_extra_blocks = 25
-    threshold = 1e-9
-
-     # this is safety for the case where the main loop is already finished
-    model.train()
-    loss, L_pde, L_consist, L_bc, L_overlap, L_sign, L_mag, L_weak = compute_losses()
-
-    loss_sm = L_sign.item() + L_mag.item()
-    print(f"After base training: loss_sign+loss_mag = {loss_sm:.3e}, final_lr={final_lr:.1e}")
-
-    if loss_sm > threshold:
-        print("Start extra training blocks (fixed lr, no scheduler, no checkpoints).")
-
-        for iblock in range(max_extra_blocks):
-            print(f"  Extra block {iblock+1} / {max_extra_blocks}")
-
-            for i in range(extra_block_size):
-                # the epoch ratio is for logging only
-                _epoch_ratio = (n_epochs + iblock * extra_block_size + i) / (
-                    n_epochs + max_extra_blocks * extra_block_size
-                )
-
-                model.train()
-                optimizer.zero_grad()
-
-                lr = optimizer.param_groups[0]["lr"]  # fixed, but still logged
-
-                loss, L_pde, L_consist, L_bc, L_overlap, L_sign, L_mag, L_weak = compute_losses()
-                loss.backward()
-                optimizer.step()
-                # do not call scheduler.step()
-
-                history.append([
-                    loss.item(),
-                    L_pde.item(),
-                    L_consist.item(),
-                    L_bc.item(),
-                    L_overlap.item(),
-                    L_sign.item(),
-                    L_mag.item(),
-                    L_weak.item()
-                ])
-
-            # evaluate after running the block for the full 100 steps
-            if hp.w_sign == 0:
-                loss_sm = L_mag.item()
-            else:
-                loss_sm = L_sign.item() + L_mag.item()
-
-            print(
-                f"  After block {iblock+1}, "
-                f"loss_sign = {L_sign.item():.3e}, "
-                f"loss_mag = {L_mag.item():.3e}, lr={lr:.1e}"
-            )
-
-            #from check_model_predictions import check_model_predictions
-            #check_model_predictions(model, device, tree_params)
-
-            if loss_sm < threshold:
-                print("  Threshold reached after this block, stop extra training.")
-                break
-
-            hp.c_mag_lower_rho = hp.c_mag_lower_rho * 0.8
-            hp.c_mag_upper_rho = hp.c_mag_upper_rho * 1.1
-            hp.c_mag_lower_sigma = hp.c_mag_lower_sigma * 0.8
-            hp.c_mag_upper_sigma = hp.c_mag_upper_sigma * 1.1
-            
-            #if hp.c_mag_upper > 5.0:
-            #    hp.c_mag_upper = 5.0
-
-
-
-        print("Extra training blocks finished.")
-    else:
-        print("loss_sign+loss_mag already below threshold, skip extra training.")
-
-    hp.c_mag_lower_rho = mag_lower_org_rho
-    hp.c_mag_upper_rho = mag_upper_org_rho
-    hp.c_mag_lower_sigma = mag_lower_org_sigma
-    hp.c_mag_upper_sigma = mag_upper_org_sigma
-    hp.w_sign = w_sign_org
-
-    os.makedirs("./data_UV", exist_ok=True)
-    torch.save(model.state_dict(), save_name_model)
-    print(f"Saved model to {save_name_model}")
-
-    hist_arr = np.array(history)
-    np.save(save_name_hist, hist_arr)
-    print(f"Saved history to {save_name_hist}")
-
-    del optimizer
-    del scheduler
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    return hist_arr
-
-def load_trained_model(file_model, t0, t1, rho0, rho1, sigma0, sigma1):
+def load_trained_model(file_model, t0, t1, rho0, rho1, sigma0, sigma1, *, matching=None):
     base = BaseNet().to(device)
     model = WrappedPotentialNet(
         base,
         T_min=t0, T_max=t1,
         Rho_min=rho0, Rho_max=rho1,
-        Sigma_min=sigma0, Sigma_max=sigma1
+        Sigma_min=sigma0, Sigma_max=sigma1, matching=matching
     ).to(device)
     model.load_state_dict(torch.load(file_model, map_location=device))
     model.eval()
@@ -373,235 +60,18 @@ def load_trained_model(file_model, t0, t1, rho0, rho1, sigma0, sigma1):
 
 _n_epochs_base=None
 
-def train_rho_window_joint(
-    irho,
-    rho_min,
-    rho_max,
-    rho_ov_min=None,
-    rho_ov_max=None,
-    sigma0=0.0,
-    sigma1=0.350,
-    model_left_blocks=None,
-    w_overlap=1.0
-):
-    
-    w_bc1 = hp.w_bc1
-    w_bc2 = hp.w_bc2
-    w_consist = hp.w_consist
-    w_pde = hp.w_pde
-    w_sign = hp.w_sign
-    w_weak = hp.w_weak
-    w_overlap = hp.w_overlap
-    epoch_1to2 = hp.epoch_1to2
+def _save_torch_atomic(payload, filename):
+    path = Path(filename)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            torch.save(payload, stream)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
-
-    if model_left_blocks is None:
-        model_left_blocks = [None, None]
-
-    has_left_interface = (rho_ov_min is not None) and all(m is not None for m in model_left_blocks)
-    w_ov_actual = w_overlap if has_left_interface else 0.0
-
-    t_blocks = [
-        (-1.0, 0.0),
-        (-2.0, -1.0),
-    ]
-
-    n_epochs_blocks = [
-        int(_n_epochs_base*epoch_1to2),
-        int(_n_epochs_base),
-    ]
-
-    w_bc_blocks = [
-        w_bc1,
-        w_bc2,
-    ]
-
-    trained_models = []
-    all_hist_local = []
-
-    model_prev = None
-    prev_model_file = None
-
-    for iblock, ((t0, t1), n_epochs, w_bc_now) in enumerate(
-        zip(t_blocks, n_epochs_blocks, w_bc_blocks), start=1
-    ):
-        
-        if (t0,t1)==(-2.0, -1.0) and hp.skip_2nd == True:
-            continue
-
-        base = BaseNet().to(device)
-        model = WrappedPotentialNet(
-            base,
-            T_min=t0, T_max=t1,
-            Rho_min=rho_min, Rho_max=rho_max,
-            Sigma_min=sigma0, Sigma_max=sigma1
-        ).to(device)
-
-        if prev_model_file is not None:
-            model.load_state_dict(torch.load(prev_model_file, map_location=device))
-
-        if model_compile:
-            model = torch.compile(model, mode="default")
-
-        file_model = f"./data_UV/model_higgs_singlet_u_rho{irho}_block{iblock}.pt"
-        file_hist = f"./data_UV/history_higgs_singlet_u_rho{irho}_block{iblock}.npy"
-        file_ckpt = f"./data_UV/checkpoint_higgs_singlet_u_rho{irho}_block{iblock}.pt"
-
-        hist = train_one_block_joint(
-            model=model,
-            n_epochs=n_epochs,
-            n_res=int(7168),
-            base_lr=3e-4,
-            loop=1.0,
-            model_prev=model_prev,
-            model_left=model_left_blocks[iblock - 1] if has_left_interface else None,
-            rho_ov_min=rho_ov_min,
-            rho_ov_max=rho_ov_max,
-            t_min=t0,
-            t_max=t1,
-            sigma_min=sigma0,
-            sigma_max=sigma1,
-            n_bc=int(4096),
-            n_interface=int(2048),
-            w_pde=w_pde,
-            w_bc=w_bc_now,
-            w_overlap=w_ov_actual,
-            w_weak=w_weak,
-            w_consist=w_consist, 
-            w_sign=w_sign,
-            save_name_model=file_model,
-            save_name_hist=file_hist,
-            save_name_ckpt=file_ckpt,
-            resume_ckpt=file_ckpt if os.path.exists(file_ckpt) else None,
-            ckpt_every=200
-        )
-
-        all_hist_local.append(hist)
-
-        loaded_model = load_trained_model(
-            file_model=file_model,
-            t0=t0, t1=t1,
-            rho0=rho_min, rho1=rho_max,
-            sigma0=sigma0, sigma1=sigma1
-        )
-        trained_models.append(loaded_model)
-
-        model_prev = loaded_model
-        prev_model_file = file_model
-
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    return all_hist_local, trained_models
-
-
-# ============================================================
-# main loop (supports split execution)
-# ============================================================
-def train(n_epochs=1000, rho_blocks=None):
-    all_hist = {}
-
-    global _n_epochs_base
-    _n_epochs_base = int(n_epochs)
-
-    n_rho_blocks = 5
-    d_rho = 0.350
-    rho_overlap = 0.02
-
-    # run all blocks [0, 1, 2, 3, 4] if none specified
-    if rho_blocks is None:
-        rho_blocks = list(range(n_rho_blocks))
-
-    prev_block_models = [None, None]
-
-    # --- when starting partway through, load the previous (irho - 1) model ---
-    first_rho = rho_blocks[0]
-    if first_rho > 0:
-        prev_rho = first_rho - 1
-        prev_rho_start = prev_rho * d_rho
-        if prev_rho < n_rho_blocks - 1:
-            prev_rho_end = (prev_rho + 1) * d_rho + rho_overlap
-        else:
-            prev_rho_end = (prev_rho + 1) * d_rho
-
-          
-        print(f"--- resuming partway: loading the trained model of rho block {prev_rho} ---")
-        t_blocks = [(-1.0, 0.0), (-2.0, -1.0)]
-
-        for iblock, (t0, t1) in enumerate(t_blocks, start=1):
-            file_model = f"./data_UV/model_higgs_singlet_u_rho{prev_rho}_block{iblock}.pt"
-
-            if os.path.exists(file_model):
-                prev_block_models[iblock - 1] = load_trained_model(
-                    file_model=file_model,
-                    t0=t0, t1=t1,
-                    rho0=prev_rho_start, rho1=prev_rho_end,
-                    sigma0=0.0, sigma1=0.350
-                )
-                print("--- load complete ---")    
-            else:
-                print(f"previous block model not found. irho={prev_rho} has not been trained yet: {file_model}")
-
-    # -------------------------------------------------------------------------
-
-    for irho in rho_blocks:
-        # safeguard for when a block index outside the specified range is passed
-        if irho >= n_rho_blocks:
-            print(f"Warning: irho={irho} exceeds the maximum number of blocks ({n_rho_blocks}). Skipping.")
-            continue
-
-        rho_start = irho * d_rho
-        
-        if irho < n_rho_blocks - 1:
-            rho_end = (irho + 1) * d_rho + rho_overlap
-        else:
-            rho_end = (irho + 1) * d_rho
-
-        if irho > 0:
-            rho_ov_min = rho_start
-            rho_ov_max = rho_start + rho_overlap
-        else:
-            rho_ov_min = None
-            rho_ov_max = None
-
-        print(f"\n===== rho block {irho}: [{rho_start:.3f}, {rho_end:.3f}] =====")
-        if rho_ov_min is not None:
-            print(f"      Overlap with previous: [{rho_ov_min:.3f}, {rho_ov_max:.3f}]")
-
-        hist_list, trained_models = train_rho_window_joint(
-            irho=irho,
-            rho_min=rho_start,
-            rho_max=rho_end,
-            rho_ov_min=rho_ov_min,
-            rho_ov_max=rho_ov_max,
-            sigma0=0.0,
-            sigma1=0.350,
-            model_left_blocks=prev_block_models,
-            w_overlap=1e-2
-        )
-
-        all_hist[irho] = hist_list
-
-        # update the model for the next loop (the right-neighbor block)
-        prev_block_models = trained_models
-        
-    return all_hist
-
-
-
-
-
-
-
-
-
-
-
-    
-# ============================================================
-# 2D Grid Extension (rho & sigma)
-# ============================================================
 
 def train_one_block_joint_2d(
     model,
@@ -635,15 +105,23 @@ def train_one_block_joint_2d(
     w_overlap=1.0,
     w_weak=1.0,       
     w_consist=1.0,  
-    w_sign=1000.0,
     save_name_model="model.pt",
     save_name_hist="history.npy",
     save_name_ckpt="checkpoint.pt",
     resume_ckpt=None,
-    ckpt_every=200
+    ckpt_every=200,
+    *,
+    pretrain_epochs=0,
+    continuing=False,
 ):
     history = []
-    start_epoch = 0    
+    start_epoch = 0
+    has_checkpoint = (
+        (continuing or not hp.non_resume)
+        and resume_ckpt is not None and Path(resume_ckpt).is_file()
+    )
+    if pretrain_epochs and not has_checkpoint:
+        pretrain_block(model, pretrain_epochs, base_lr)
 
     optimizer = SOAP(model.parameters(), lr=base_lr)
     scheduler = CosineAnnealingLR(
@@ -652,10 +130,20 @@ def train_one_block_joint_2d(
         eta_min=hp.eta_min
     )
 
-    if hp.non_resume:
-        resume_ckpt = None
+    def save_checkpoint(epoch):
+        checkpoint = {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "history": history,
+            "base_lr": base_lr,
+            "n_epochs": n_epochs,
+        }
+        _save_torch_atomic(checkpoint, save_name_ckpt)
+        print(f"Saved checkpoint to {save_name_ckpt}")
 
-    if resume_ckpt is not None and os.path.exists(resume_ckpt):
+    if has_checkpoint:
         ckpt = torch.load(resume_ckpt, map_location=device)
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -664,9 +152,14 @@ def train_one_block_joint_2d(
         history = ckpt.get("history", [])
 
         if "n_epochs" in ckpt and ckpt["n_epochs"] != n_epochs:
+            if pretrain_epochs or continuing:
+                raise ValueError(f"FRG epoch count differs from {resume_ckpt}; use a separate run directory")
             print(f"Warning: checkpoint n_epochs={ckpt['n_epochs']} != current n_epochs={n_epochs}")
 
         print(f"Resume from epoch {start_epoch}/{n_epochs}: {resume_ckpt}")
+    elif pretrain_epochs:
+        # Completed pretraining, before the first FRG step.
+        save_checkpoint(-1)
 
     #warmup_epochs = max(1, int(0.03 * n_epochs))
     '''
@@ -727,8 +220,6 @@ def train_one_block_joint_2d(
             )
         # ===================================================
 
-        L_sign, L_mag = loss_sign_and_mag_couplings(model, n_samp=int(1024), rho_cut=None, sigma_cut=None, margin=1e-8)
-        
         L_weak = torch.tensor(0.0, device=device)
         '''
         if w_weak > 0.0:
@@ -742,12 +233,10 @@ def train_one_block_joint_2d(
             + w_consist * L_consist  
             + w_bc * L_bc
             + w_overlap * L_overlap
-            + hp.w_sign * L_sign
-            + hp.w_mag * L_mag
             + w_weak * L_weak 
         )
 
-        return loss, L_pde, L_consist, L_bc, L_overlap, L_sign, L_mag, L_weak
+        return loss, L_pde, L_consist, L_bc, L_overlap, L_weak
 
     for epoch in range(start_epoch, n_epochs):
         global _epoch_ratio # keep the existing declaration
@@ -757,15 +246,16 @@ def train_one_block_joint_2d(
         optimizer.zero_grad()
 
         lr = optimizer.param_groups[0]["lr"]
-        loss, L_pde, L_consist, L_bc, L_overlap, L_sign, L_mag, L_weak = compute_losses()
+        loss, L_pde, L_consist, L_bc, L_overlap, L_weak = compute_losses()
         loss.backward()
         optimizer.step()
         scheduler.step()
 
         history.append([
             loss.item(), L_pde.item(), L_consist.item(),
-            L_bc.item(), L_overlap.item(), L_sign.item(),
-            L_mag.item(), L_weak.item() 
+            L_bc.item(), L_overlap.item(),
+            0.0, 0.0,  # Reserved columns in the saved history format.
+            L_weak.item(),
         ])
 
         if (epoch + 1) % 200 == 0 or epoch == start_epoch:
@@ -775,150 +265,23 @@ def train_one_block_joint_2d(
                 f"loss_consist = {L_consist.item():.1e}, "
                 f"loss_bc = {L_bc.item():.1e}, "
                 f"loss_ov = {L_overlap.item():.1e}, "
-                f"loss_sign = {L_sign.item():.1e}, "
-                f"loss_mag = {L_mag.item():.1e}, "
                 #f"loss_weak = {L_weak.item():.1e}, " 
                 f"lr={lr:.1e}"
             )
 
             #from check_model_predictions import check_model_predictions
-            #check_model_predictions(model, device, tree_params)
 
         if ((epoch + 1) % ckpt_every == 0) or (epoch + 1 == n_epochs):
-            ckpt = {
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scheduler_state_dict": scheduler.state_dict(),
-                "history": history,
-                "base_lr": base_lr,
-                "n_epochs": n_epochs,
-            }
+            save_checkpoint(epoch)
+            Path(save_name_hist).parent.mkdir(parents=True, exist_ok=True)
+            np.save(save_name_hist, np.asarray(history))
 
-            ckpt_dir = os.path.dirname(save_name_ckpt) or "."
-            hist_dir = os.path.dirname(save_name_hist) or "."
-            model_dir = os.path.dirname(save_name_model) or "."
-
-            os.makedirs(ckpt_dir, exist_ok=True)
-            os.makedirs(hist_dir, exist_ok=True)
-            os.makedirs(model_dir, exist_ok=True)
-
-            torch.save(ckpt, save_name_ckpt)
-            np.save(save_name_hist, np.array(history))
-            print(f"Saved checkpoint to {save_name_ckpt}")
-
-
-    mag_lower_org_rho = hp.c_mag_lower_rho
-    mag_upper_org_rho = hp.c_mag_upper_rho
-    mag_lower_org_sigma = hp.c_mag_lower_sigma
-    mag_upper_org_sigma = hp.c_mag_upper_sigma
-    w_sign_org = hp.w_sign
-
-    #hp.w_sign = 1.0
-    
-    # freeze the lr at the value it had when the scheduled epochs finished
-    final_lr = optimizer.param_groups[0]["lr"]
-    for g in optimizer.param_groups:
-        g["lr"] = final_lr
-
-    extra_block_size = 100
-    max_extra_blocks = 25
-    threshold = 1e-9
-
-    # this is safety for the case where the main loop is already finished
-    model.train()
-    loss, L_pde, L_consist, L_bc, L_overlap, L_sign, L_mag, L_weak = compute_losses()
-
-
-    loss_sm = L_sign.item() + L_mag.item()
-    print(f"After base training: loss_sign+loss_mag = {loss_sm:.3e}, final_lr={final_lr:.1e}")
-
-    do_extra = getattr(hp, "do_extra", True)
-
-    if loss_sm > threshold and do_extra == True:
-        print("Start extra training blocks (fixed lr, no scheduler, no checkpoints).")
-
-        for iblock in range(max_extra_blocks):
-            print(f"  Extra block {iblock+1} / {max_extra_blocks}")
-
-            for i in range(extra_block_size):
-                # the epoch ratio is for logging only
-                _epoch_ratio = (n_epochs + iblock * extra_block_size + i) / (
-                    n_epochs + max_extra_blocks * extra_block_size
-                )
-
-                model.train()
-                optimizer.zero_grad()
-
-                lr = optimizer.param_groups[0]["lr"]  # fixed, but still logged
-
-                loss, L_pde, L_consist, L_bc, L_overlap, L_sign, L_mag, L_weak = compute_losses()
-                loss.backward()
-                optimizer.step()
-                # do not call scheduler.step()
-
-                history.append([
-                    loss.item(),
-                    L_pde.item(),
-                    L_consist.item(),
-                    L_bc.item(),
-                    L_overlap.item(),
-                    L_sign.item(),
-                    L_mag.item(),
-                    L_weak.item()
-                ])
-
-
-            # evaluate after running the block for the full 100 steps
-            if hp.w_sign == 0:
-                loss_sm = L_mag.item()
-            else:
-                loss_sm = L_sign.item() + L_mag.item()
-
-            print(
-                f"  After block {iblock+1}, "
-                f"loss_sign = {L_sign.item():.3e},"
-                f"loss_mag = {L_mag.item():.3e}, lr={lr:.1e}"
-           )
-
-            #from check_model_predictions import check_model_predictions
-            #check_model_predictions(model, device, tree_params)
-
-            if loss_sm < threshold:
-                print("  Threshold reached after this block, stop extra training.")
-                break
-
-            hp.c_mag_lower_rho = hp.c_mag_lower_rho * 0.8
-            hp.c_mag_upper_rho = hp.c_mag_upper_rho * 1.1
-            hp.c_mag_lower_sigma = hp.c_mag_lower_sigma * 0.8
-            hp.c_mag_upper_sigma = hp.c_mag_upper_sigma * 1.1
-
-            #if hp.c_mag_upper > 5.0:
-            #    hp.c_mag_upper = 5.0
-
-
-
-        print("Extra training blocks finished.")
-    else:
-        print("loss_sign+loss_mag already below threshold, skip extra training.")
-
-    
-    hp.c_mag_lower_rho = mag_lower_org_rho
-    hp.c_mag_upper_rho = mag_upper_org_rho
-    hp.c_mag_lower_sigma = mag_lower_org_sigma
-    hp.c_mag_upper_sigma = mag_upper_org_sigma
-    hp.w_sign = w_sign_org
-
-
-
-    # create the directory for 2D
-    os.makedirs("./data_UV_2D", exist_ok=True)
-    torch.save(model.state_dict(), save_name_model)
-    print(f"Saved model to {save_name_model}")
-
-    hist_arr = np.array(history)
+    hist_arr = np.asarray(history).reshape(-1, 8)
+    Path(save_name_hist).parent.mkdir(parents=True, exist_ok=True)
     np.save(save_name_hist, hist_arr)
     print(f"Saved history to {save_name_hist}")
+    _save_torch_atomic(model.state_dict(), save_name_model)
+    print(f"Saved model to {save_name_model}")
 
     del optimizer
     del scheduler
@@ -946,13 +309,13 @@ def train_rho_sigma_window_joint(
     sigma_ov_max=None,
     model_left_blocks=None,
     model_bottom_blocks=None,
-    w_overlap=1.0
+    w_overlap=1.0,
+    *, matching, out_dir, initial_dir=None, base_lr=3e-4,
 ):
     w_bc1 = hp.w_bc1
     w_bc2 = hp.w_bc2
     w_consist = hp.w_consist
     w_pde = hp.w_pde
-    w_sign = hp.w_sign
     w_weak = hp.w_weak
     w_overlap = hp.w_overlap
     epoch_1to2 = hp.epoch_1to2
@@ -968,13 +331,10 @@ def train_rho_sigma_window_joint(
     # enable the overlap loss if either interface is present
     w_ov_actual = w_overlap if (has_left_interface or has_bottom_interface) else 0.0
 
-    t_blocks = [
-        (-1.0, 0.0),
-        (-2.0, -1.0),
-    ]
+    t_blocks = matching.t_blocks
 
     n_epochs_blocks = [
-        int(_n_epochs_base*epoch_1to2),
+        int(_n_epochs_base*epoch_1to2) if initial_dir is None else _n_epochs_base,
         int(_n_epochs_base),
     ]
 
@@ -992,29 +352,36 @@ def train_rho_sigma_window_joint(
     for iblock, ((t0, t1), n_epochs, w_bc_now) in enumerate(
         zip(t_blocks, n_epochs_blocks, w_bc_blocks), start=1
     ):
+        model_name = f"higgs_singlet_u_rho{irho}_sig{isigma}_block{iblock}"
+        file_model = Path(out_dir) / f"model_{model_name}.pt"
+        file_hist = Path(out_dir) / f"history_{model_name}.npy"
+        file_ckpt = Path(out_dir) / f"checkpoint_{model_name}.pt"
+        resume_ckpt = file_ckpt if file_ckpt.is_file() else None
+
         base = BaseNet().to(device)
         model = WrappedPotentialNet(
             base,
             T_min=t0, T_max=t1,
             Rho_min=rho_min, Rho_max=rho_max,
-            Sigma_min=sigma_min, Sigma_max=sigma_max
+            Sigma_min=sigma_min, Sigma_max=sigma_max, matching=matching
         ).to(device)
 
-        if prev_model_file is not None:
+        if initial_dir is not None:
+            if resume_ckpt is None:
+                initial_model = initial_dir / file_model.name
+                model.load_state_dict(torch.load(initial_model, map_location=device, weights_only=True))
+                print(f"Initialized from {initial_model}")
+        elif prev_model_file is not None:
             model.load_state_dict(torch.load(prev_model_file, map_location=device))
 
         if model_compile:
             model = torch.compile(model, mode="default")
 
-        file_model = f"./data_UV_2D/model_higgs_singlet_u_rho{irho}_sig{isigma}_block{iblock}.pt"
-        file_hist = f"./data_UV_2D/history_higgs_singlet_u_rho{irho}_sig{isigma}_block{iblock}.npy"
-        file_ckpt = f"./data_UV_2D/checkpoint_higgs_singlet_u_rho{irho}_sig{isigma}_block{iblock}.pt"
-
         hist = train_one_block_joint_2d(
             model=model,
             n_epochs=n_epochs,
             n_res=int(7168),
-            base_lr=3e-4,
+            base_lr=base_lr,
             loop=1.0,
             model_prev=model_prev,
             model_left=model_left_blocks[iblock - 1] if has_left_interface else None,
@@ -1036,12 +403,12 @@ def train_rho_sigma_window_joint(
             w_overlap=w_ov_actual,
             w_weak=w_weak,
             w_consist=w_consist, 
-            w_sign=w_sign,
             save_name_model=file_model,
             save_name_hist=file_hist,
             save_name_ckpt=file_ckpt,
-            resume_ckpt=file_ckpt if os.path.exists(file_ckpt) else None,
-            ckpt_every=200
+            resume_ckpt=resume_ckpt,
+            pretrain_epochs=matching.pretrain_epochs if initial_dir is None else 0,
+            continuing=initial_dir is not None,
         )
 
         all_hist_local.append(hist)
@@ -1050,7 +417,7 @@ def train_rho_sigma_window_joint(
             file_model=file_model,
             t0=t0, t1=t1,
             rho0=rho_min, rho1=rho_max,
-            sigma0=sigma_min, sigma1=sigma_max
+            sigma0=sigma_min, sigma1=sigma_max, matching=matching
         )
         trained_models.append(loaded_model)
         model_prev = loaded_model
@@ -1065,53 +432,53 @@ def train_rho_sigma_window_joint(
 # ============================================================
 # Main 2D Loop (supports partway restart / resume)
 # ============================================================
-def train_rho_sigma(n_epochs=1000, rho_blocks=None, sigma_blocks=None):
+def train_rho_sigma(n_epochs=1000, rho_blocks=None, sigma_blocks=None, *,
+                    matching=None, out_dir=None, initial_dir=None, base_lr=3e-4):
+    matching = LitimMatching() if matching is None else matching
+    if out_dir is None:
+        suffix = "_only" if n_epochs == 0 else ""
+        out_dir = matching.data_dir() + suffix
+    out_dir = Path(out_dir)
+    if initial_dir is None and (out_dir / "continuation_settings.json").exists():
+        raise ValueError("use --continue-from to resume training in this directory")
+    matching.save_or_check(out_dir)
     all_hist = {}
 
     global _n_epochs_base
     _n_epochs_base = int(n_epochs)
 
-    # Rho grids
-    n_rho_blocks = 5
-    d_rho = 0.350
-    rho_overlap = 0.02
-    
-    # Sigma grids
-    n_sigma_blocks = 5
-    d_sigma = 0.350
-    sigma_overlap = 0.02
+    n_rho_blocks = matching.n_rho_blocks
+    n_sigma_blocks = matching.n_sigma_blocks
 
     # run all blocks if none specified in the arguments
     if rho_blocks is None:
-        rho_blocks = list(range(n_rho_blocks))
+        rho_blocks = range(n_rho_blocks)
     if sigma_blocks is None:
-        sigma_blocks = list(range(n_sigma_blocks))
+        sigma_blocks = range(n_sigma_blocks)
 
     # list holding the trained 2D models [irho][isigma]
-    trained_grid_models = [[None for _ in range(n_sigma_blocks)] for _ in range(n_rho_blocks)]
+    trained_grid_models = [[None]*n_sigma_blocks for _ in range(n_rho_blocks)]
 
     # --- helper: load the trained model of the given (irho, isigma) if it exists ---
-    def try_load_models(r_idx, s_idx):
-        r_start = r_idx * d_rho
-        r_end = (r_idx + 1) * d_rho + (rho_overlap if r_idx < n_rho_blocks - 1 else 0.0)
-        s_start = s_idx * d_sigma
-        s_end = (s_idx + 1) * d_sigma + (sigma_overlap if s_idx < n_sigma_blocks - 1 else 0.0)
+    def try_load_models(r_idx, s_idx, data_dir=out_dir):
+        r_start, r_end = matching.rho_bounds(r_idx)
+        s_start, s_end = matching.sigma_bounds(s_idx)
 
-        t_blocks = [(-1.0, 0.0), (-2.0, -1.0)]
+        t_blocks = matching.t_blocks
         loaded = [None, None]
 
         for iblock, (t0, t1) in enumerate(t_blocks, start=1):
             # skip the second block if hp.skip_2nd is True
-            if (t0, t1) == (-2.0, -1.0) and getattr(hp, 'skip_2nd', False):
+            if iblock == 2 and initial_dir is None and getattr(hp, 'skip_2nd', False):
                 continue
             
-            file_model = f"./data_UV_2D/model_higgs_singlet_u_rho{r_idx}_sig{s_idx}_block{iblock}.pt"
+            file_model = data_dir / f"model_higgs_singlet_u_rho{r_idx}_sig{s_idx}_block{iblock}.pt"
             if os.path.exists(file_model):
                 loaded[iblock - 1] = load_trained_model(
                     file_model=file_model,
                     t0=t0, t1=t1,
                     rho0=r_start, rho1=r_end,
-                    sigma0=s_start, sigma1=s_end
+                    sigma0=s_start, sigma1=s_end, matching=matching
                 )
             else:
                 # if even one required block is missing, treat the load as incomplete
@@ -1122,18 +489,23 @@ def train_rho_sigma(n_epochs=1000, rho_blocks=None, sigma_blocks=None):
     for irho in rho_blocks:
         for isigma in sigma_blocks:
             # skip out-of-range specifications
-            if irho >= n_rho_blocks or isigma >= n_sigma_blocks:
+            if not (0 <= irho < n_rho_blocks and 0 <= isigma < n_sigma_blocks):
                 continue
 
-            rho_start = irho * d_rho
-            rho_end = (irho + 1) * d_rho + (rho_overlap if irho < n_rho_blocks - 1 else 0.0)
+            rho_start, rho_end = matching.rho_bounds(irho)
             rho_ov_min = rho_start if irho > 0 else None
-            rho_ov_max = rho_start + rho_overlap if irho > 0 else None
+            rho_ov_max = rho_start + matching.field_overlap if irho > 0 else None
 
-            sigma_start = isigma * d_sigma
-            sigma_end = (isigma + 1) * d_sigma + (sigma_overlap if isigma < n_sigma_blocks - 1 else 0.0)
+            sigma_start, sigma_end = matching.sigma_bounds(isigma)
             sigma_ov_min = sigma_start if isigma > 0 else None
-            sigma_ov_max = sigma_start + sigma_overlap if isigma > 0 else None
+            sigma_ov_max = sigma_start + matching.field_overlap if isigma > 0 else None
+
+            if initial_dir is None and matching.pretrain_epochs:
+                epochs = (int(n_epochs * hp.epoch_1to2), n_epochs)
+                for block, expected in enumerate(epochs, start=1):
+                    path = out_dir / f"checkpoint_higgs_singlet_u_rho{irho}_sig{isigma}_block{block}.pt"
+                    if path.is_file() and torch.load(path, map_location="cpu")["n_epochs"] != expected:
+                        raise ValueError(f"FRG epoch count differs from {path}; use a separate run directory")
 
             # 1. skip if this block itself is already trained
             current_models = try_load_models(irho, isigma)
@@ -1150,7 +522,8 @@ def train_rho_sigma(n_epochs=1000, rho_blocks=None, sigma_blocks=None):
                 left_models = trained_grid_models[irho - 1][isigma]
                 if left_models is None or left_models[0] is None:
                     print(f"  --> loading the trained model of the left boundary (rho={irho-1}, sig={isigma}) from disk")
-                    left_models = try_load_models(irho - 1, isigma)
+                    neighbor_dir = initial_dir if initial_dir is not None and irho - 1 not in rho_blocks else out_dir
+                    left_models = try_load_models(irho - 1, isigma, neighbor_dir)
                     trained_grid_models[irho - 1][isigma] = left_models
                     if left_models[0] is None:
                         print(f"  Warning: left-boundary model not found (rho={irho-1}, sig={isigma})")
@@ -1160,7 +533,8 @@ def train_rho_sigma(n_epochs=1000, rho_blocks=None, sigma_blocks=None):
                 bottom_models = trained_grid_models[irho][isigma - 1]
                 if bottom_models is None or bottom_models[0] is None:
                     print(f"  --> loading the trained model of the bottom boundary (rho={irho}, sig={isigma-1}) from disk")
-                    bottom_models = try_load_models(irho, isigma - 1)
+                    neighbor_dir = initial_dir if initial_dir is not None and isigma - 1 not in sigma_blocks else out_dir
+                    bottom_models = try_load_models(irho, isigma - 1, neighbor_dir)
                     trained_grid_models[irho][isigma - 1] = bottom_models
                     if bottom_models[0] is None:
                         print(f"  Warning: bottom-boundary model not found (rho={irho}, sig={isigma-1})")
@@ -1183,13 +557,86 @@ def train_rho_sigma(n_epochs=1000, rho_blocks=None, sigma_blocks=None):
                 sigma_ov_max=sigma_ov_max,
                 model_left_blocks=left_models,
                 model_bottom_blocks=bottom_models,
-                w_overlap=1e-2
+                w_overlap=1e-2,
+                matching=matching,
+                out_dir=out_dir,
+                initial_dir=initial_dir,
+                base_lr=base_lr,
             )
 
             all_hist[f"rho{irho}_sig{isigma}"] = hist_list
             trained_grid_models[irho][isigma] = trained_models
 
     return all_hist
+
+
+def continue_rho_sigma(src_dir, n_epochs, rho_blocks=None, sigma_blocks=None, *,
+                       matching, out_dir=None, base_lr=3e-5):
+    """Start a new FRG schedule from the saved weights of each time block."""
+    import fcntl
+
+    if n_epochs < 1:
+        raise ValueError("--epochs must be positive for additional training")
+    if not np.isfinite(base_lr) or base_lr < hp.eta_min:
+        raise ValueError(f"--continue-lr must be finite and at least {hp.eta_min:g}")
+    source = Path(src_dir).resolve()
+    output = Path(out_dir or source.with_name(f"{source.name}_add{n_epochs}")).resolve()
+    if output.is_relative_to(source):
+        raise ValueError("--out-dir must be outside the source model directory")
+    matching.save_or_check(source, create=False)
+    rho_blocks = range(matching.n_rho_blocks) if rho_blocks is None else rho_blocks
+    sigma_blocks = range(matching.n_sigma_blocks) if sigma_blocks is None else sigma_blocks
+
+    # A selected rectangle can border cells whose weights stay fixed.
+    required_cells = {(rho, sigma) for rho in rho_blocks for sigma in sigma_blocks}
+    if rho_blocks.start:
+        required_cells.update((rho_blocks.start - 1, sigma) for sigma in sigma_blocks)
+    if sigma_blocks.start:
+        required_cells.update((rho, sigma_blocks.start - 1) for rho in rho_blocks)
+    for rho, sigma in sorted(required_cells):
+        for block in range(1, len(matching.t_blocks) + 1):
+            path = source / f"model_higgs_singlet_u_rho{rho}_sig{sigma}_block{block}.pt"
+            if not path.is_file():
+                raise ValueError(f"source model is missing: {path}")
+
+    settings = {
+        "source": str(source),
+        "epochs": n_epochs,
+        "base_lr": base_lr,
+        "eta_min": hp.eta_min,
+        "rho_blocks": list(rho_blocks),
+        "sigma_blocks": list(sigma_blocks),
+    }
+    output.mkdir(parents=True, exist_ok=True)
+    # Acquire the lock before the first write so simultaneous initializations
+    # cannot read incomplete settings or modify each other's checkpoints.
+    directory_fd = os.open(output, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(f"another continuation is using {output}") from exc
+
+        settings_path = output / "continuation_settings.json"
+        pending_settings = settings_path.with_suffix(".tmp")
+        if settings_path.exists():
+            if json.loads(settings_path.read_text()) != settings:
+                raise ValueError(f"continuation settings differ in {settings_path}")
+        elif any(path.name not in {"litim_settings.json", pending_settings.name} for path in output.iterdir()):
+            raise ValueError(f"--out-dir already contains another run: {output}")
+
+        matching.save_or_check(output)
+        if not settings_path.exists():
+            pending_settings.write_text(json.dumps(settings, indent=2) + "\n")
+            pending_settings.replace(settings_path)
+
+        return train_rho_sigma(
+            n_epochs, rho_blocks=rho_blocks, sigma_blocks=sigma_blocks,
+            matching=matching, out_dir=output, initial_dir=source, base_lr=base_lr,
+        )
+    finally:
+        os.close(directory_fd)
+
 
 # ============================================================
 # Main 2D Loop (round 2: a smoothing pass that also includes interface continuity on the right/top boundaries)
@@ -1216,13 +663,13 @@ def train_rho_sigma_window_joint_round2(
     model_bottom_blocks=None,
     model_right_blocks=None,
     model_top_blocks=None,
-    w_overlap=1.0
+    w_overlap=1.0,
+    *, matching,
 ):
     w_bc1 = hp.w_bc1
     w_bc2 = hp.w_bc2
     w_consist = hp.w_consist
     w_pde = hp.w_pde
-    w_sign = hp.w_sign
     w_weak = hp.w_weak
     w_overlap = hp.w_overlap
     epoch_1to2 = hp.epoch_1to2
@@ -1246,10 +693,7 @@ def train_rho_sigma_window_joint_round2(
         has_left_interface or has_bottom_interface or has_right_interface or has_top_interface
     ) else 0.0
 
-    t_blocks = [
-        (-1.0, 0.0),
-        (-2.0, -1.0),
-    ]
+    t_blocks = matching.t_blocks
 
     n_epochs_blocks = [
         int(_n_epochs_base*epoch_1to2),
@@ -1275,7 +719,7 @@ def train_rho_sigma_window_joint_round2(
             base,
             T_min=t0, T_max=t1,
             Rho_min=rho_min, Rho_max=rho_max,
-            Sigma_min=sigma_min, Sigma_max=sigma_max
+            Sigma_min=sigma_min, Sigma_max=sigma_max, matching=matching
         ).to(device)
 
         if prev_model_file is not None:
@@ -1325,7 +769,6 @@ def train_rho_sigma_window_joint_round2(
             w_overlap=w_ov_actual,
             w_weak=w_weak,
             w_consist=w_consist,
-            w_sign=w_sign,
             save_name_model=file_model,
             save_name_hist=file_hist,
             save_name_ckpt=file_ckpt,
@@ -1339,7 +782,7 @@ def train_rho_sigma_window_joint_round2(
             file_model=file_model,
             t0=t0, t1=t1,
             rho0=rho_min, rho1=rho_max,
-            sigma0=sigma_min, sigma1=sigma_max
+            sigma0=sigma_min, sigma1=sigma_max, matching=matching
         )
         trained_models.append(loaded_model)
         model_prev = loaded_model
@@ -1356,10 +799,11 @@ def train_rho_sigma_round2(
     n_epochs=1000,
     rho_blocks=None,
     sigma_blocks=None,
-    src_dir="./data_UV_2D",
-    out_dir="./data_UV_2D_round2",
+    src_dir=None,
+    out_dir=None,
+    *, matching=None,
 ):
-    """Round-2 pass: warm-start from the 25-cell x 2-block solution completed in
+    """Round-2 pass: warm-start from the two time blocks of each field cell completed in
     round 1 (src_dir) as the initial guess, and retrain with the previously
     unimposed right/top interface-continuity loss added. The output goes to
     out_dir, separate from src_dir; the contents of src_dir are never modified.
@@ -1369,37 +813,37 @@ def train_rho_sigma_round2(
     global _n_epochs_base
     _n_epochs_base = int(n_epochs)
 
-    os.makedirs(out_dir, exist_ok=True)
+    matching = LitimMatching() if matching is None else matching
+    src_dir = matching.data_dir() if src_dir is None else src_dir
+    source_settings = LitimMatching.load(src_dir)
+    if source_settings is not None:
+        matching = replace(matching, pretrain_epochs=source_settings.pretrain_epochs)
+    out_dir = matching.data_dir(round_number=2) if out_dir is None else out_dir
+    if Path(src_dir).resolve() == Path(out_dir).resolve():
+        raise ValueError("round 2 requires a separate output directory")
+    matching.save_or_check(src_dir, create=False)
+    matching.save_or_check(out_dir)
 
-    # Rho grids
-    n_rho_blocks = 5
-    d_rho = 0.350
-    rho_overlap = 0.02
-
-    # Sigma grids
-    n_sigma_blocks = 5
-    d_sigma = 0.350
-    sigma_overlap = 0.02
+    n_rho_blocks = matching.n_rho_blocks
+    n_sigma_blocks = matching.n_sigma_blocks
 
     if rho_blocks is None:
-        rho_blocks = list(range(n_rho_blocks))
+        rho_blocks = range(n_rho_blocks)
     if sigma_blocks is None:
-        sigma_blocks = list(range(n_sigma_blocks))
+        sigma_blocks = range(n_sigma_blocks)
 
     # list holding the round-2 trained models [irho][isigma]
-    trained_grid_models = [[None for _ in range(n_sigma_blocks)] for _ in range(n_rho_blocks)]
+    trained_grid_models = [[None]*n_sigma_blocks for _ in range(n_rho_blocks)]
 
     def try_load_models_from(r_idx, s_idx, data_dir):
-        r_start = r_idx * d_rho
-        r_end = (r_idx + 1) * d_rho + (rho_overlap if r_idx < n_rho_blocks - 1 else 0.0)
-        s_start = s_idx * d_sigma
-        s_end = (s_idx + 1) * d_sigma + (sigma_overlap if s_idx < n_sigma_blocks - 1 else 0.0)
+        r_start, r_end = matching.rho_bounds(r_idx)
+        s_start, s_end = matching.sigma_bounds(s_idx)
 
-        t_blocks = [(-1.0, 0.0), (-2.0, -1.0)]
+        t_blocks = matching.t_blocks
         loaded = [None, None]
 
         for iblock, (t0, t1) in enumerate(t_blocks, start=1):
-            if (t0, t1) == (-2.0, -1.0) and getattr(hp, 'skip_2nd', False):
+            if iblock == 2 and getattr(hp, 'skip_2nd', False):
                 continue
 
             file_model = f"{data_dir}/model_higgs_singlet_u_rho{r_idx}_sig{s_idx}_block{iblock}.pt"
@@ -1408,7 +852,7 @@ def train_rho_sigma_round2(
                     file_model=file_model,
                     t0=t0, t1=t1,
                     rho0=r_start, rho1=r_end,
-                    sigma0=s_start, sigma1=s_end
+                    sigma0=s_start, sigma1=s_end, matching=matching
                 )
             else:
                 # if even one required block is missing, treat the load as incomplete
@@ -1417,21 +861,19 @@ def train_rho_sigma_round2(
 
     for irho in rho_blocks:
         for isigma in sigma_blocks:
-            if irho >= n_rho_blocks or isigma >= n_sigma_blocks:
+            if not (0 <= irho < n_rho_blocks and 0 <= isigma < n_sigma_blocks):
                 continue
 
-            rho_start = irho * d_rho
-            rho_end = (irho + 1) * d_rho + (rho_overlap if irho < n_rho_blocks - 1 else 0.0)
+            rho_start, rho_end = matching.rho_bounds(irho)
             rho_ov_min = rho_start if irho > 0 else None
-            rho_ov_max = rho_start + rho_overlap if irho > 0 else None
-            rho_ov_min2 = rho_end - rho_overlap if irho < n_rho_blocks - 1 else None
+            rho_ov_max = rho_start + matching.field_overlap if irho > 0 else None
+            rho_ov_min2 = rho_end - matching.field_overlap if irho < n_rho_blocks - 1 else None
             rho_ov_max2 = rho_end if irho < n_rho_blocks - 1 else None
 
-            sigma_start = isigma * d_sigma
-            sigma_end = (isigma + 1) * d_sigma + (sigma_overlap if isigma < n_sigma_blocks - 1 else 0.0)
+            sigma_start, sigma_end = matching.sigma_bounds(isigma)
             sigma_ov_min = sigma_start if isigma > 0 else None
-            sigma_ov_max = sigma_start + sigma_overlap if isigma > 0 else None
-            sigma_ov_min2 = sigma_end - sigma_overlap if isigma < n_sigma_blocks - 1 else None
+            sigma_ov_max = sigma_start + matching.field_overlap if isigma > 0 else None
+            sigma_ov_min2 = sigma_end - matching.field_overlap if isigma < n_sigma_blocks - 1 else None
             sigma_ov_max2 = sigma_end if isigma < n_sigma_blocks - 1 else None
 
             # 1. if this cell is already trained in round 2 (out_dir), load and skip
@@ -1515,7 +957,8 @@ def train_rho_sigma_round2(
                 model_bottom_blocks=bottom_models,
                 model_right_blocks=right_models,
                 model_top_blocks=top_models,
-                w_overlap=1e-2
+                w_overlap=1e-2,
+                matching=matching,
             )
 
             all_hist[f"rho{irho}_sig{isigma}"] = hist_list

@@ -6,6 +6,7 @@ from perturbation.config_params import finite_T
 from thermal_functions import u_thermal_finiteT, u_CW_zeroT
 from my_networks import u_tree_exact
 from FRG_residual import R_FRG_in
+from litim_matching import uv_slopes
 
 import hyperparams as hp
 device = hp.device
@@ -94,7 +95,7 @@ def loss_bc0(model, n_bc):
     '''
 
     # get all first/second derivatives predicted directly by the model
-    u, du_drho, du_dsigma, urr, uss, urs = model(t_in, rho_in, sigma_in)
+    _, du_drho, du_dsigma, *_ = model(t_in, rho_in, sigma_in)
 
     t_phys = model.unscale_t(t_in)
     rho_phys = model.unscale_rho(rho_in)
@@ -102,89 +103,27 @@ def loss_bc0(model, n_bc):
 
     global myflag
     if myflag is None:
-        print("loss_bc0 (finite T) imposed at physical t =", t_phys[0, 0].item())
+        print("loss_bc0 imposed at physical t =", t_phys[0, 0].item())
         myflag = 1.0
 
-    # compute the seed (target) potential
-    rho_phys_req = rho_phys.detach().clone().requires_grad_(True)
-    sigma_phys_req = sigma_phys.detach().clone().requires_grad_(True)
-    t_phys_fixed = t_phys.detach().clone()
-
-    uv_cw = hp.uv_cw
-
-    if finite_T:
-        u_seed_req = (u_tree_exact(t_phys_fixed, rho_phys_req, sigma_phys_req) 
-        + u_thermal_finiteT(t_phys_fixed, rho_phys_req, sigma_phys_req)
-        + u_CW_zeroT(t_phys_fixed, rho_phys_req, sigma_phys_req)*uv_cw
-        )
-        
+    matching = getattr(model, "matching", None)
+    if matching is not None:
+        target_rho, target_sigma = uv_slopes(rho_phys, sigma_phys, matching)
     else:
-        u_seed_req = (u_tree_exact(t_phys_fixed, rho_phys_req, sigma_phys_req)
-                      +u_CW_zeroT(t_phys_fixed, rho_phys_req, sigma_phys_req)*uv_cw
-                      )
-        
-    # --- compute the first derivatives of the target ---
-    du_seed_drho, du_seed_dsigma = torch.autograd.grad(
-        u_seed_req,
-        (rho_phys_req, sigma_phys_req),
-        grad_outputs=torch.ones_like(u_seed_req),
-        create_graph=True,  # set True in order to compute second derivatives
-        retain_graph=True,
-    )
+        # Boundary used by the legacy rho/sigma slice runs.
+        rho_req = rho_phys.detach().requires_grad_(True)
+        sigma_req = sigma_phys.detach().requires_grad_(True)
+        t_fixed = t_phys.detach()
+        seed = u_tree_exact(t_fixed, rho_req, sigma_req)
+        if finite_T:
+            seed = seed + u_thermal_finiteT(t_fixed, rho_req, sigma_req, cutoff="litim")
+        if hp.uv_cw:
+            seed = seed + hp.uv_cw * u_CW_zeroT(t_fixed, rho_req, sigma_req)
+        target_rho, target_sigma = autograd.grad(
+            seed, (rho_req, sigma_req), grad_outputs=torch.ones_like(seed),
+        )
 
-    # loss of the first derivatives
-    loss_rho = ((du_seed_drho.detach() - du_drho) ** 2).mean()
-    loss_sigma = ((du_seed_dsigma.detach() - du_dsigma) ** 2).mean()
-
-
-    '''
-    # --- compute the second derivatives of the target ---
-    du_seed_drhorho = torch.autograd.grad(
-        du_seed_drho, rho_phys_req,
-        grad_outputs=torch.ones_like(du_seed_drho),
-        create_graph=False, retain_graph=True
-    )[0]
-
-    du_seed_dsigmasigma = torch.autograd.grad(
-        du_seed_dsigma, sigma_phys_req,
-        grad_outputs=torch.ones_like(du_seed_dsigma),
-        create_graph=False, retain_graph=True
-    )[0]
-
-    du_seed_drhosigma = torch.autograd.grad(
-        du_seed_drho, sigma_phys_req,
-        grad_outputs=torch.ones_like(du_seed_drho),
-        create_graph=False, retain_graph=False
-    )[0]
-
-    # ==========================================
-    # compute the soft mask (restricted to the region rho_phys_req, sigma_phys_req > x0)
-    # ==========================================
-    mask_temp = 100.
-    origin_cut = 0.1
-    mask_rho = torch.sigmoid(mask_temp * (rho_phys_req - origin_cut))
-    mask_sigma = torch.sigmoid(mask_temp * (sigma_phys_req - origin_cut))
-    soft_mask = mask_rho * mask_sigma
-
-    def masked_mean(loss_tensor):
-        """Weighted average by the mask; evaluate the loss only over the region of valid samples."""
-        eps = 1e-12
-        return (loss_tensor * soft_mask).sum() / (soft_mask.sum() + eps)
-
-
-    # loss of the second derivatives (automatically includes the finite-temperature thermal-loop correction)
-    loss_urr = masked_mean((du_seed_drhorho.detach() - urr)**2)
-    loss_uss = masked_mean((du_seed_dsigmasigma.detach() - uss)**2)
-    loss_urs = masked_mean((du_seed_drhosigma.detach() - urs)**2)
-
-    #print(du_seed_drhorho[0][0])
-
-    w2nd=hp.w_bc1_diff2
-    return loss_rho + loss_sigma + w2nd*(loss_urr + loss_uss + loss_urs)
-    '''
-
-    return loss_rho + loss_sigma
-
+    return ((target_rho - du_drho)**2).mean() + ((target_sigma - du_dsigma)**2).mean()
 
 
 def loss_bc(model, model_prev, n_bc):
@@ -234,8 +173,13 @@ def loss_pde(model, n_res, loop=1.0, epoch_ratio=0.0):
     sigma_in = torch.empty(n_res, 1, device=device).uniform_(-1.0, 1.0)
 
     t_uni = torch.empty(n_uni, 1, device=device).uniform_(-1.0, 1.0)
-    t_cheb = sample_cheb_like(n_cheb, device)
-    t_in = torch.cat([t_uni, t_cheb], dim=0)
+    matching = getattr(model, "matching", None)
+    if matching is not None and matching.t_sampling == "uniform":
+        # Keep the draw sizes so the field samples remain identical at a fixed seed.
+        t_rest = torch.empty(n_cheb, 1, device=device).uniform_(-1.0, 1.0)
+    else:
+        t_rest = sample_cheb_like(n_cheb, device)
+    t_in = torch.cat([t_uni, t_rest], dim=0)
 
     rho_uni = torch.empty(n_uni, 1, device=device).uniform_(-1.0, 1.0)
     rho_cheb = sample_cheb_like(n_cheb, device)

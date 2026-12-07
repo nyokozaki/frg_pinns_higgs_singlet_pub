@@ -1,6 +1,8 @@
+import argparse
 import gc
+import json
+from pathlib import Path
 import torch
-import torch.nn as nn
 import numpy as np
 import torch.autograd as autograd
 import matplotlib.pyplot as plt
@@ -27,46 +29,27 @@ set_seed(1234)
 # UV parameters / running couplings (exactly matching the new training code)
 # ============================================================
 
-from perturbation.config_params import tau_uv, finite_T, k_IR, t_range, fixed_tau
-from thermal_functions import get_u_ring
-from running_couplings import tree_params, get_running_couplings, get_running_masses, get_running_quartics
-[aH,lamH] = tree_params
-
+from perturbation import config_params as physics
+from FRG_residual import flow_rhs
+from litim_matching import uv_potential
 from my_networks import u_tree_exact, BaseNet, WrappedPotentialNet
 
-kloop = 1.0 / (12.0 * torch.pi**2)
-NGS = 3.0
+DEFAULT_DATA_DIR = Path("data_UV_default")
 
 
-def get_eta_rho(t):
-    with torch.no_grad():
-        g1, g2, yt = get_running_couplings(t)
+def finish_plot(fig, path):
+    if path is None:
+        plt.show()
+    else:
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
 
-    gamma = (1.0 / (16.0 * torch.pi**2)) * (
-        3.0 * yt**2
-        - 3.0 * g1**2 / 4.0
-        - 9.0 * g2**2 / 4.0
-    )
-    return 2.0 * gamma
-
-
-######################################################################
-
-# ============================================================
-# Time block mapping (2 blocks)
-# TIME CONVENTION (high energy -> low energy):
-#   block1: t in [-1.0,  0.0]   (UV side)
-#   block2: t in [-2.0, -1.0]
-# ============================================================
 
 def get_time_block_info(t_val):
-    """2-block structure"""
-    if -1.0 <= t_val <= 0.0:
-        return 1, -1.0, 0.0
-    elif -2.0 <= t_val < -1.0:
-        return 2, -2.0, -1.0
-    else:
-        raise ValueError("t_val must be in [-2.0, 0.0].")
+    for block, (left, right) in enumerate(hp.t_blocks, 1):
+        if left <= t_val <= right:
+            return block, left, right
+    raise ValueError(f"t_val must be in [{hp.t_blocks[-1][0]}, 0].")
 
 
 # ============================================================
@@ -124,20 +107,18 @@ def eval_model_point(model, t_val, rho_val):
 
 
 # ============================================================
-# Stitched global rho-slice (5 rho blocks)
+# Stitched global rho-slice
 # ============================================================
 
 def stitched_slice_matched(
     t_val,
-    n_per_block=200
+    n_per_block=200,
+    data_dir=DEFAULT_DATA_DIR,
 ):
-    """5 rho blocks with drho=0.35, overlap=0.02"""
+    """Stitch the learned potential using additive offsets at the window edges."""
     block_id, t0, t1 = get_time_block_info(t_val)
 
-    n_rho_blocks = 5
-    drho = 0.350
-    rho_overlap = 0.02
-
+    n_rho_blocks = hp.n_rho_blocks
     rho_blocks = []
     u_tree_blocks = []
     u_pred_blocks = []
@@ -145,15 +126,9 @@ def stitched_slice_matched(
     model0_for_anchor = None
 
     for irho in range(n_rho_blocks):
-        rho_start = irho * drho
-        if irho < n_rho_blocks - 1:
-            rho_end = (irho + 1) * drho + rho_overlap
-            rho_end0 = (irho + 1) * drho
-        else:
-            rho_end = (irho + 1) * drho
-            rho_end0 = (irho + 1) * drho
-
-        file_model = f"./data_UV/model_higgs_only_u_rho{irho}_block{block_id}.pt"
+        rho_start, rho_end = hp.rho_bounds(irho)
+        rho_end0 = (irho + 1)*hp.d_rho
+        file_model = Path(data_dir)/f"model_higgs_only_u_rho{irho}_block{block_id}.pt"
 
         model = make_model_for_range(
             file_model,
@@ -221,84 +196,59 @@ def stitched_slice_matched(
 # Plot stitched t-slices (revised)
 # ============================================================
 
-def plot_u():
-    t_list = [0.0, -0.5, -1.0, -1.5, -2.0]
+def plot_u(data_dir=DEFAULT_DATA_DIR, output=None):
+    t_end = hp.t_blocks[-1][0]
+    t_list = np.linspace(0.0, t_end, 5)
 
     fig, axes = plt.subplots(2, 3, figsize=(17, 9), sharex=True, sharey=False)
     axes = axes.flatten()
 
     import thermal_np as thermal
-    from thermal_functions import u_CW_zeroT
+    from thermal_functions import get_u_ring, u_CW_zeroT
 
     for i, t_val in enumerate(t_list):
         rho_all, u_tree_all, u_pred_all, shifts = stitched_slice_matched(
             t_val=t_val,
-            n_per_block=200
+            n_per_block=200, data_dir=data_dir,
         )
 
-        rho_np = rho_all
-        t_np = np.full_like(rho_np, t_val)
-
-        #finite_T = True
-        # --- compute and add the ring term ---
-        if finite_T:
-            # convert the NumPy array to a PyTorch tensor
-            t_tensor = my_to(t_np)
-            rho_tensor = my_to(rho_np)
-            rho_zero_tensor = my_to(np.zeros_like(rho_np)) # tensor at rho=0
-
+        t = np.full_like(rho_all, t_val)
+        rho_zero = np.zeros_like(rho_all)
+        u_pert = thermal.u_pert(t, rho_all) - thermal.u_pert(t, rho_zero)
+        perturbative_label = 'Running tree'
+        if t_val == t_end:
             with torch.no_grad():
-                u_ring_tensor = get_u_ring(t_tensor, rho_tensor)
-                u_ring_zero_tensor = get_u_ring(t_tensor, rho_zero_tensor)
-
-                # subtract the constant term at rho=0
-                u_ring_net = u_ring_tensor - u_ring_zero_tensor
-                u_ring_np = u_ring_net.detach().cpu().numpy().flatten()
-
-            # add the ring term to the NN prediction
-            u_pred_with_ring = u_pred_all + u_ring_np
-        else:
-            # do not add the ring term when not at finite temperature
-            u_pred_with_ring = u_pred_all
-        # ---------------------------
-
-        u_pert_vals = thermal.u_pert(t_np, rho_np)
-        u_pert_offset = thermal.u_pert(t_np, np.zeros_like(rho_np))
-        u_pert_vals = u_pert_vals - u_pert_offset
-
-        u_finiteT_vals = thermal.u_seed_finiteT(t_np, rho_np)
-
-
-        rho_tor=my_to(rho_np)
-        t_tor = my_to(t_np)
-
-        rho0_tor=my_to(rho_np*0)
-        t_tor = my_to(t_np)
-
-        u_cw = u_CW_zeroT(t_tor,rho_tor).detach().cpu().numpy().flatten()
-        u_cw0 = u_CW_zeroT(t_tor,rho0_tor).detach().cpu().numpy().flatten()
-
-        u_pert_vals = u_pert_vals + (u_cw - u_cw0)*np.heaviside(-(t_np + 2.0)+1e-5, 1.0)
-
-
+                t_tensor = my_to(t)
+                rho_tensor = my_to(rho_all)
+                rho_zero_tensor = my_to(rho_zero)
+                cw = u_CW_zeroT(t_tensor, rho_tensor) - u_CW_zeroT(t_tensor, rho_zero_tensor)
+            u_pert += cw.cpu().numpy()
+            perturbative_label += ' + CW'
 
         ax = axes[i]
-        ax.plot(rho_all, u_tree_all, 'k-', lw=1.5, label='tree')
-        # changed here to u_pred_with_ring
-        ax.plot(rho_all, u_pred_with_ring, 'r--', lw=1.5, label='NN+ring stitched')
-        ax.plot(rho_all, u_pert_vals,      color='tab:blue',  linestyle='-.', lw=1.5, label='RGE (T=0)')
-        ax.plot(rho_all, u_finiteT_vals,  color='tab:green', linestyle=':',  lw=1.5, label='finite T')
+        ax.plot(rho_all, u_tree_all, 'k-', lw=1.5, label='UV tree, canonically scaled')
+        ax.plot(rho_all, u_pred_all, 'r--', lw=1.5, label='PINN stitched')
+        if physics.finite_T and t_val == t_end:
+            with torch.no_grad():
+                ring = get_u_ring(t_tensor, rho_tensor) - get_u_ring(t_tensor, rho_zero_tensor)
+            ax.plot(rho_all, u_pred_all + ring.cpu().numpy(), 'r:', lw=1.5, label='PINN + gauge ring')
+        if t_val == 0.0:
+            ax.plot(rho_all, uv_potential(rho_all) - uv_potential(0.),
+                    color='tab:orange', lw=1.5, label='Matched UV target')
+        ax.plot(rho_all, u_pert, color='tab:blue', linestyle='-.', lw=1.5, label=perturbative_label)
+        if physics.finite_T:
+            u_thermal = thermal.u_seed_finiteT(t, rho_all)
+            ax.plot(rho_all, u_thermal, color='tab:green', linestyle=':', lw=1.5,
+                    label='Running tree + thermal (AE)')
 
         # Show rho block boundaries
-        _dx = 0.350
-        _xtot = 0.350 * 5
-        for rb in np.arange(_dx, _xtot, _dx):
+        for rb in hp.d_rho*np.arange(1, hp.n_rho_blocks):
             ax.axvline(rb, color='gray', lw=0.8, ls=':', alpha=0.5)
 
         block_id, _, _ = get_time_block_info(t_val)
         ax.set_title(f't={t_val:.2f}, block={block_id}')
         ax.set_xlabel('rho')
-        ax.set_xlim(0.0, _xtot)
+        ax.set_xlim(0.0, hp.rho_max)
         ax.grid(alpha=0.3)
 
         if i % 3 == 0:
@@ -310,32 +260,34 @@ def plot_u():
         fig.delaxes(axes[j])
 
     axes[0].legend()
+    if physics.finite_T:
+        axes[4].legend()
     fig.tight_layout()
-    plt.show()
+    finish_plot(fig, output)
 
 # ============================================================
-# Training history plots (5 rho blocks, 2 time blocks)
+# Training history plots
 # ============================================================
 
-def plot_training_histories_all_rho():
-    n_rho_blocks = 5
-    fig, axes = plt.subplots(3, 2, figsize=(10, 15), sharey=True)
-    axes = axes.flatten()
+def plot_training_histories_all_rho(data_dir=DEFAULT_DATA_DIR, output=None):
+    n_rho_blocks = hp.n_rho_blocks
+    fig, axes = plt.subplots(n_rho_blocks, 1, figsize=(8, max(3.5, 10*n_rho_blocks/3)),
+                             sharey=True, squeeze=False)
 
     for irho in range(n_rho_blocks):
-        file_hist_1 = f"./data_UV/history_higgs_only_u_rho{irho}_block1.npy"
-        file_hist_2 = f"./data_UV/history_higgs_only_u_rho{irho}_block2.npy"
+        file_hist_1 = Path(data_dir)/f"history_higgs_only_u_rho{irho}_block1.npy"
+        file_hist_2 = Path(data_dir)/f"history_higgs_only_u_rho{irho}_block2.npy"
 
         hist1 = np.load(file_hist_1)
         hist2 = np.load(file_hist_2)
 
-        ax = axes[irho]
-        # History columns: [loss, Lpde, Lbc, Loverlap, Lsign, Lmag]
-        ax.plot(hist1[:, 1], label='pde b1 [-1.0, 0.0]')
-        ax.plot(hist1[:, 2], label='bc  b1 [-1.0, 0.0]')
+        ax = axes[irho, 0]
+        # The PDE and boundary losses are columns 1 and 3 of the saved history.
+        ax.plot(hist1[:, 1], label=f'pde b1 {hp.t_blocks[0]}')
+        ax.plot(hist1[:, 3], label=f'bc b1 {hp.t_blocks[0]}')
 
-        ax.plot(hist2[:, 1], '--', label='pde b2 [-2.0,-1.0]')
-        ax.plot(hist2[:, 2], '--', label='bc  b2 [-2.0,-1.0]')
+        ax.plot(hist2[:, 1], '--', label=f'pde b2 {hp.t_blocks[1]}')
+        ax.plot(hist2[:, 3], '--', label=f'bc b2 {hp.t_blocks[1]}')
 
         ax.set_yscale('log')
         ax.set_title(f'irho={irho}')
@@ -345,76 +297,30 @@ def plot_training_histories_all_rho():
         ax.grid(alpha=0.3)
         ax.set_ylim(1e-8, 0.1)
 
-    if n_rho_blocks < len(axes):
-        fig.delaxes(axes[-1])
-
-    axes[0].legend(fontsize=8)
+    axes[0, 0].legend(fontsize=8)
     fig.suptitle(
         'Training losses for all rho-blocks (UV->IR, block1=UV, block2=IR)',
         y=1.00
     )
     fig.tight_layout()
-    plt.show()
-
-
-# ============================================================
-# Helper functions for residual check
-# ============================================================
-
-def coth(x, eps=1e-10):
-    return torch.cosh(x) / (torch.sinh(x) + eps)
+    finish_plot(fig, output)
 
 
 def get_rho_block_index(rho_val):
-    """5 blocks with drho=0.350"""
-    irho = int(np.floor(rho_val / 0.350))
-    if irho < 0:
-        irho = 0
-    if irho > 4:
-        irho = 4
-    return irho
+    return int(np.clip(np.floor(rho_val/hp.d_rho), 0, hp.n_rho_blocks - 1))
 
 
-# ============================================================
-# Load models for residual check (5 rho blocks, 2 time blocks)
-# ============================================================
-
-def load_models_blockwise(rho0, rho1):
-    """5 rho blocks, 2 time blocks"""
-    models_block1 = {}
-    models_block2 = {}
-
-    n_rho_blocks = 5
-    drho = 0.350
-    rho_overlap = 0.02
-
-    for irho in range(n_rho_blocks):
-        rho_start = irho * drho
-        if irho < n_rho_blocks - 1:
-            rho_end = (irho + 1) * drho + rho_overlap
-        else:
-            rho_end = (irho + 1) * drho
-
-        file1 = f"./data_UV/model_higgs_only_u_rho{irho}_block1.pt"
-        file2 = f"./data_UV/model_higgs_only_u_rho{irho}_block2.pt"
-
-        models_block1[irho] = make_model_for_range(
-            file1,
-            -1.0, 0.0, rho_start, rho_end
-        )
-        models_block2[irho] = make_model_for_range(
-            file2,
-            -2.0, -1.0, rho_start, rho_end
-        )
-
-    return models_block1, models_block2
-
-
-# ============================================================
-# Residual check (2 blocks, running couplings)
-# ============================================================
-
-LPAp = 1.0
+def load_models_blockwise(rho0, rho1, data_dir=DEFAULT_DATA_DIR):
+    models = []
+    for block_id, (t0, t1) in enumerate(hp.t_blocks, 1):
+        models.append({
+            irho: make_model_for_range(
+                Path(data_dir)/f"model_higgs_only_u_rho{irho}_block{block_id}.pt",
+                t0, t1, *hp.rho_bounds(irho),
+            )
+            for irho in range(get_rho_block_index(rho0), get_rho_block_index(rho1) + 1)
+        })
+    return tuple(models)
 
 
 def residual_check_blockwise(
@@ -424,7 +330,8 @@ def residual_check_blockwise(
     t1,
     rho0,
     rho1,
-    invert_t_axis=False
+    invert_t_axis=False,
+    output_dir=None,
 ):
     Nt_check = 121
     Nrho_check = 161
@@ -432,151 +339,33 @@ def residual_check_blockwise(
     t_vals = np.linspace(t0, t1, Nt_check)
     rho_vals = np.linspace(rho0, rho1, Nrho_check)
 
-    u_np = np.zeros((Nt_check, Nrho_check))
-    u_t_np = np.zeros_like(u_np)
-    rhs_np = np.zeros_like(u_np)
-    res_np = np.zeros_like(u_np)
-    loop_np = np.zeros_like(u_np)
+    res_np = np.empty((Nt_check, Nrho_check))
+    loop_np = np.empty_like(res_np)
+    rho_indices = np.array([get_rho_block_index(rho) for rho in rho_vals])
+    time_indices = np.array([get_time_block_info(t)[0] for t in t_vals])
 
-    for it, t_val in enumerate(t_vals):
-        if -1.0 <= t_val <= 0.0:
-            t_block_id = 1
-        elif -2.0 <= t_val < -1.0:
-            t_block_id = 2
-        else:
-            raise ValueError("t_val must be in [-2.0, 0]")
-
-        for ir, rho_val in enumerate(rho_vals):
-            irho = get_rho_block_index(rho_val)
-
-            if t_block_id == 1:
-                model = models_block1[irho]
-            else:
-                model = models_block2[irho]
-
-            t_grid = my_to([[t_val]])
-            rho_grid = my_to([[rho_val]])
-
-            t_in = model.scale_t(t_grid)
-            rho_in = model.scale_rho(rho_grid)
-
-            t_in.requires_grad_(True)
-            rho_in.requires_grad_(True)
-
-            u_tuple = model(t_in, rho_in)
-            u = u_tuple[0]
-
-            u_t_in = autograd.grad(
-                outputs=u,
-                inputs=t_in,
-                grad_outputs=torch.ones_like(u),
-                create_graph=True,
-                retain_graph=True,
-            )[0]
-
-            u_rho_in = autograd.grad(
-                outputs=u,
-                inputs=rho_in,
-                grad_outputs=torch.ones_like(u),
-                create_graph=True,
-                retain_graph=True,
-            )[0]
-
-            u_rhorho_in = autograd.grad(
-                outputs=u_rho_in,
-                inputs=rho_in,
-                grad_outputs=torch.ones_like(u_rho_in),
-                create_graph=True,
-                retain_graph=True,
-            )[0]
-
-            A_T = model.A_T
-            A_RHO = model.A_RHO
-
-            u_t = A_T * u_t_in
-            u_rho = A_RHO * u_rho_in
-            u_rhorho = A_RHO * A_RHO * u_rhorho_in
-
-            rho_phys = model.unscale_rho(rho_in)
-
-            eps = 1e-10
-
-            mG2 = u_rho
-            mH2 = u_rho + 2.0 * rho_phys * u_rhorho
-
-            termG_0 = 1.0 / torch.sqrt(torch.clamp(1.0 + mG2, min=eps))
-            termH_0 = 1.0 / torch.sqrt(torch.clamp(1.0 + mH2, min=eps))
-
-            # use running couplings
-            t_phys_lp = model.unscale_t(t_in).detach()
+    for block_id, models in enumerate((models_block1, models_block2), 1):
+        time_mask = time_indices == block_id
+        if not time_mask.any():
+            continue
+        for irho, model in models.items():
+            rho_mask = rho_indices == irho
+            if not rho_mask.any():
+                continue
+            t_grid, rho_grid = np.meshgrid(t_vals[time_mask], rho_vals[rho_mask], indexing='ij')
+            t = my_to(t_grid.reshape(-1, 1))
+            rho = my_to(rho_grid.reshape(-1, 1))
+            t_in = model.scale_t(t).requires_grad_(True)
+            rho_in = model.scale_rho(rho).requires_grad_(True)
+            u = model(t_in, rho_in)[0]
+            u_tin, u_rin = autograd.grad(u.sum(), (t_in, rho_in), create_graph=True)
+            u_rrin = autograd.grad(u_rin.sum(), rho_in)[0]
             with torch.no_grad():
-                g1, g2, yt = get_running_couplings(t_phys_lp)
-
-            mW2 = 0.5 * g2**2 * rho_phys
-            mZ2 = 0.5 * (g2**2 + g1**2) * rho_phys
-            mt2 = yt**2 * rho_phys
-
-            termW0 = 1.0 / torch.sqrt(torch.clamp(1.0 + mW2, min=eps))
-            termZ0 = 1.0 / torch.sqrt(torch.clamp(1.0 + mZ2, min=eps))
-            termT0 = 1.0 / torch.sqrt(torch.clamp(1.0 + mt2, min=eps))
-
-            #print(finite_T)
-            if finite_T:
-                t_phys = model.unscale_t(t_in)
-                tau_t = tau_uv * torch.exp(-t_phys)
-
-                EG = torch.sqrt(torch.clamp(1.0 + mG2, min=eps))
-                EH = torch.sqrt(torch.clamp(1.0 + mH2, min=eps))
-
-                E_W = torch.sqrt(torch.clamp(1.0 + mW2, min=eps))
-                E_Z = torch.sqrt(torch.clamp(1.0 + mZ2, min=eps))
-                E_T = torch.sqrt(torch.clamp(1.0 + mt2, min=eps))
-
-                factorG = coth(EG / (2.0 * tau_t), eps=0.0)
-                factorH = coth(EH / (2.0 * tau_t), eps=0.0)
-
-                factor_W = coth(E_W / (2.0 * tau_t), eps=0.0)
-                factor_Z = coth(E_Z / (2.0 * tau_t), eps=0.0)
-                factor_T = torch.tanh(E_T / (2.0 * tau_t))
-
-                termG = termG_0 * factorG
-                termH = termH_0 * factorH
-
-                termW = termW0 * factor_W
-                termZ = termZ0 * factor_Z
-                termT = termT0 * factor_T
-
-            else:
-                termG, termH = termG_0, termH_0
-                termW, termZ, termT = termW0, termZ0, termT0
-
-            loop_sum = (
-                3.0 * termG
-                + termH
-                + 6.0 * termW
-                + 3.0 * termZ
-                - 12.0 * termT
-            )
-
-            rloop = kloop * loop_sum
-            loop_term = torch.clamp(rloop, min=-2.0, max=2.0)
-
-            # eta using running couplings
-            with torch.no_grad():
-                eta_rho = get_eta_rho(t_phys_lp)
-
-            rhs = (
-                -4.0 * u
-                + (2.0 + eta_rho * LPAp) * rho_phys * u_rho
-                + loop_term
-            )
-            res = u_t - rhs
-
-            u_np[it, ir] = u.detach().cpu().item()
-            u_t_np[it, ir] = u_t.detach().cpu().item()
-            rhs_np[it, ir] = rhs.detach().cpu().item()
-            res_np[it, ir] = res.detach().cpu().item()
-            loop_np[it, ir] = loop_term.detach().cpu().item()
+                rhs, loop = flow_rhs(t, rho, u, model.A_RHO*u_rin, model.A_RHO**2*u_rrin)
+                residual = model.A_T*u_tin - rhs
+            indices = np.ix_(time_mask, rho_mask)
+            res_np[indices] = residual.cpu().numpy().reshape(t_grid.shape)
+            loop_np[indices] = loop.cpu().numpy().reshape(t_grid.shape)
 
     abs_res = np.abs(res_np)
     abs_loop = np.abs(loop_np)
@@ -584,7 +373,6 @@ def residual_check_blockwise(
     print("max |res|   =", np.max(abs_res))
     print("mean |res|  =", np.mean(abs_res))
     print("median |res|=", np.median(abs_res))
-    print("Max u:", np.max(np.abs(u_np)))
 
     rel_res_loop = abs_res / (abs_loop + 1e-12)
 
@@ -609,15 +397,14 @@ def residual_check_blockwise(
     axes[2].set_ylabel('t')
 
     for ax in axes:
-        # Block boundary at t = -1.0
-        ax.axhline(-1.0, color='w', lw=1.0, ls='--', alpha=0.8)
+        ax.axhline(hp.t_blocks[0][0], color='w', lw=1.0, ls='--', alpha=0.8)
 
     if invert_t_axis:
         for ax in axes:
             ax.invert_yaxis()
 
     fig.tight_layout()
-    plt.show()
+    finish_plot(fig, None if output_dir is None else Path(output_dir)/"residual.png")
 
     # Line plots
     irho_list = [0, Nrho_check // 4, Nrho_check // 2, 3 * Nrho_check // 4, int(3.9 * Nrho_check / 4.0)]
@@ -625,28 +412,51 @@ def residual_check_blockwise(
     for ir in irho_list:
         ax.plot(t_vals, rel_res_loop[:, ir], label=f"rho={rho_vals[ir]:.2f}")
     ax.axhline(1e-1, color='k', lw=1, ls='--')
-    ax.axvline(-1.0, color='gray', lw=1, ls=':')
+    ax.axvline(hp.t_blocks[0][0], color='gray', lw=1, ls=':')
     ax.set_yscale('log')
     ax.set_title('relative residual vs t')
     ax.set_xlabel('t')
     ax.set_ylabel('|res| / |loop|')
     ax.legend()
     ax.grid(alpha=0.3)
-    plt.show()
+    finish_plot(fig, None if output_dir is None else Path(output_dir)/"residual_slices.png")
 
 
-# ============================================================
-# Example usage of residual check
-# ============================================================
-def plot_residual():
-
-    _dx = 0.350
-    _xtot = 0.350*5
-    models_b1, models_b2 = load_models_blockwise(0.0, _xtot)
-
+def plot_residual(data_dir=DEFAULT_DATA_DIR, output_dir=None):
+    models_b1, models_b2 = load_models_blockwise(0.0, hp.rho_max, data_dir)
     residual_check_blockwise(
-        models_b1, models_b2,
-        t0=-2.0, t1=0.0,
-        rho0=0.0, rho1=_xtot,
-        invert_t_axis=False
+        models_b1, models_b2, t0=hp.t_blocks[-1][0], t1=0.0, rho0=0.0, rho1=hp.rho_max,
+        output_dir=output_dir,
     )
+
+
+def main():
+    global device
+    parser = argparse.ArgumentParser(description="Plot a completed Higgs-only PINN run.")
+    parser.add_argument('--tag', default='default')
+    parser.add_argument('--device', default='cpu')
+    args = parser.parse_args()
+    device = args.device
+    data_dir = Path(f"data_UV_{args.tag}")
+    from running_couplings import MATCHING, configure_run
+
+    try:
+        config = json.loads((data_dir/"run_config.json").read_text())
+        if config.get("ir_matching") != MATCHING:
+            raise ValueError(f"{data_dir} must contain a matched Litim run ({MATCHING})")
+        configure_run(config["k_IR"], config["temperature"], MATCHING,
+                      rho_block_count=len(config["rho_blocks"]))
+    except (ValueError, FileNotFoundError) as exc:
+        parser.error(str(exc))
+    if (config["rho_blocks"] != [list(hp.rho_bounds(i)) for i in range(hp.n_rho_blocks)]
+            or config["t_blocks"] != [list(bounds) for bounds in hp.t_blocks]
+            or config["k_IR"] != physics.k_IR or config["k_UV"] != physics.k_UV):
+        parser.error("the run must use the current field and time domains and scales")
+    hp.truncation = config["truncation"]
+    plot_u(data_dir, data_dir/"potential.png")
+    plot_training_histories_all_rho(data_dir, data_dir/"losses.png")
+    plot_residual(data_dir, data_dir)
+
+
+if __name__ == "__main__":
+    main()

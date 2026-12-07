@@ -197,7 +197,7 @@ class BaseNet(nn.Module):
 # ============================================================
 
 class WrappedPotentialNet(nn.Module):
-    def __init__(self, base_net, T_min, T_max, Rho_min, Rho_max, Sigma_min, Sigma_max):
+    def __init__(self, base_net, T_min, T_max, Rho_min, Rho_max, Sigma_min, Sigma_max, *, matching=None):
         super().__init__()
         self.base = base_net
         self.T_min = T_min
@@ -206,6 +206,9 @@ class WrappedPotentialNet(nn.Module):
         self.Rho_max = Rho_max
         self.Sigma_min = Sigma_min
         self.Sigma_max = Sigma_max
+        self.matching = matching
+        self.tau_uv = matching.tau_uv if matching is not None else tau_uv
+        self.finite_T = self.tau_uv > 0.0 if matching is not None else finite_T
 
     def scale_t(self, t_phys):
         return 2.0 * (t_phys - self.T_min) / (self.T_max - self.T_min) - 1.0
@@ -253,7 +256,7 @@ class WrappedPotentialNet(nn.Module):
         muH2_t = aH * torch.exp(-2.0 * t_phys)
         muS2_t = aS * torch.exp(-2.0 * t_phys)
 
-        if finite_T:
+        if self.finite_T:
             kh1, kh2, ks1, ks2, khs = 1.0, 1.0, 0.8, 0.8, 0.8
         else:
             kh1, kh2, ks1, ks2, khs = 0.8, 1.2, 0.8, 0.8, 0.8
@@ -272,10 +275,10 @@ class WrappedPotentialNet(nn.Module):
         uss_tree = 2.0 * lamS * ks2
         urs_tree = lamHS * khs
 
-        tau = tau_uv * torch.exp(-t_phys)
+        tau = self.tau_uv * torch.exp(-t_phys)
         _kh, _ks = (0.2, 0.1)
 
-        if finite_T:
+        if self.finite_T:
             u_th = _kh * rho_phys * tau**2 + _ks * sigma_phys * tau**2
             ur_th = _kh * (tau**2)
             us_th = _ks * (tau**2)

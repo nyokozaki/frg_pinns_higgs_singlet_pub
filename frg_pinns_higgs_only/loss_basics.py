@@ -2,9 +2,7 @@ import torch
 import numpy as np
 import torch.autograd as autograd
 
-from perturbation.config_params import finite_T
-from thermal_functions import u_thermal_finiteT, u_CW_zeroT
-from my_networks import u_tree_exact
+from litim_matching import uv_slope
 from FRG_residual import R_FRG_in
 
 import hyperparams as hp
@@ -35,63 +33,18 @@ def loss_consistency(model, t_in, rho_in):
 
 
 
-myflag = None
-
 def sample_cheb_like(n, device):
     u = torch.empty(n, device=device).uniform_(0, np.pi)
     return torch.cos(u).unsqueeze(1)
 
+
 def loss_bc0(model, n_bc):
     t_in = torch.full((n_bc, 1), 1.0, device=device)
-
-    rho_in = (
-        torch.empty(n_bc, 1, device=device)
-        .uniform_(-1.0, 1.0)
-        .requires_grad_(True)
-    )
-
-    # get all first/second derivatives predicted directly by the model
-    u, du_drho, urr = model(t_in, rho_in)
-
-    t_phys = model.unscale_t(t_in)
-    rho_phys = model.unscale_rho(rho_in)
-
-    global myflag
-    if myflag is None:
-        print("loss_bc0 (finite T) imposed at physical t =", t_phys[0, 0].item())
-        myflag = 1.0
-
-    # compute the seed (target) potential
-    rho_phys_req = rho_phys.detach().clone().requires_grad_(True)
-    t_phys_fixed = t_phys.detach().clone()
-
-    uv_cw = hp.uv_cw
-
-    if finite_T:
-        u_seed_req = (u_tree_exact(t_phys_fixed, rho_phys_req)
-        + u_thermal_finiteT(t_phys_fixed, rho_phys_req)
-        + u_CW_zeroT(t_phys_fixed, rho_phys_req)*uv_cw
-        )
-
-    else:
-        u_seed_req = (u_tree_exact(t_phys_fixed, rho_phys_req)
-                      +u_CW_zeroT(t_phys_fixed, rho_phys_req)*uv_cw
-                      )
-
-    # --- compute the first derivatives of the target ---
-    (du_seed_drho,) = torch.autograd.grad(
-        u_seed_req,
-        (rho_phys_req,),
-        grad_outputs=torch.ones_like(u_seed_req),
-        create_graph=True,
-        retain_graph=True,
-    )
-
-    # loss of the first derivatives
-    loss_rho = ((du_seed_drho.detach() - du_drho) ** 2).mean()
-
-    return loss_rho
-
+    rho_in = torch.empty(n_bc, 1, device=device).uniform_(-1.0, 1.0)
+    _, du_drho, _ = model(t_in, rho_in)
+    rho = model.unscale_rho(rho_in).cpu().numpy()
+    target = torch.as_tensor(uv_slope(rho), dtype=du_drho.dtype, device=du_drho.device)
+    return ((target - du_drho)**2).mean()
 
 
 def loss_bc(model, model_prev, n_bc):
@@ -120,8 +73,12 @@ def loss_pde(model, n_res, loop=1.0, epoch_ratio=0.0):
     n_cheb = n_res - n_uni
 
     t_uni = torch.empty(n_uni, 1, device=device).uniform_(-1.0, 1.0)
-    t_cheb = sample_cheb_like(n_cheb, device)
-    t_in = torch.cat([t_uni, t_cheb], dim=0)
+    if hp.t_sampling == "uniform":
+        # Keep the same draw sizes so only the time samples change at a fixed seed.
+        t_rest = torch.empty(n_cheb, 1, device=device).uniform_(-1.0, 1.0)
+    else:
+        t_rest = sample_cheb_like(n_cheb, device)
+    t_in = torch.cat([t_uni, t_rest], dim=0)
 
     rho_uni = torch.empty(n_uni, 1, device=device).uniform_(-1.0, 1.0)
     rho_cheb = sample_cheb_like(n_cheb, device)

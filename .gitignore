@@ -1,24 +1,14 @@
 __pycache__/
-*.pyc
-*.pyo
-.ipynb_checkpoints/
-*.ipynb
-
-# training / solver outputs
-data_UV/
-data_UV_*/
-data_UV_2D/
-data_sigma/
-mydata/
-plots_pinn/
-logs/
-results/
-plots/
-*.log
-*.npz
-*.pt
-*.npy
-
-# editor / OS
+*.py[cod]
+.venv/
 .DS_Store
-*.swp
+*.log
+*.pt
+*.pth
+*.npy
+*.npz
+*.zip
+data_UV*/
+plots_pinn/
+/figures/
+/frg_discrete/results_appendix_def/

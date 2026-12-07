@@ -158,19 +158,14 @@ def _m32_pos(m2):
     return torch.clamp(m2, min=0.0) ** 1.5
 
 
-def u_thermal_finiteT(t_phys, rho_phys, sigma_phys):
+def u_thermal_finiteT(t_phys, rho_phys, sigma_phys, *, cutoff="full"):
     """
     Finite-T thermal part of the dimensionless potential u_th(t, rho, sigma),
     1-loop (non-ring-resummed) piece only:
 
       u_th = u_1loop(bare masses in J_B/J_F)
 
-    The Arnold-Espinosa ring/daisy correction (zero-mode only) is intentionally
-    NOT included here -- it lives separately in get_u_ring() below. Callers that
-    need the physical (ring-resummed) potential must add get_u_ring() themselves;
-    this bare 1-loop version is what loss_extensions.py's del_aH (-> F_H_target)
-    is built from, deliberately, since a third rho-derivative of the ring piece
-    is non-analytic at rho=0 (see CLAUDE.md).
+    Add get_u_ring() to apply the Arnold–Espinosa zero-mode correction.
 
     Included modes:
       - scalar: Goldstones + 2 scalar eigenmodes
@@ -178,8 +173,14 @@ def u_thermal_finiteT(t_phys, rho_phys, sigma_phys):
         see get_u_ring())
       - fermion: top in 1-loop only
 
+    cutoff="full" keeps the full thermal integral for existing references.
+    cutoff="momentum" uses x_min=k(t)/T for approximate sign/magnitude guidance.
+    cutoff="litim" also adds the lower-boundary term required by spatial-Litim
+    one-loop matching, used at t=0 for the UV boundary condition.
     All masses are dimensionless in the FRG convention, tau_t = T/k.
     """
+    if cutoff not in ("full", "momentum", "litim"):
+        raise ValueError("cutoff must be full, momentum, or litim")
     orig_shape = rho_phys.shape
 
     t_phys = t_phys.view(-1, 1)
@@ -224,16 +225,20 @@ def u_thermal_finiteT(t_phys, rho_phys, sigma_phys):
     yt2_T = mt2 / tau2
 
     _t, _w = get_leggauss_for(yt2_T, _GL_t_cpu, _GL_w_cpu)
+    # x=p/T; at each t the matching/guidance scale is k(t).
+    thermal_options = dict(x_min=0.0 if cutoff == "full" else tau2.rsqrt(),
+                           litim_boundary=(cutoff == "litim"),
+                           x_max=40.0 if cutoff == "litim" else 20.0)
 
-    JB_G  = J_B(yG2,  _t, _w)
-    JB_1  = J_B(y1_2, _t, _w)
-    JB_2  = J_B(y2_2, _t, _w)
+    JB_G  = J_B(yG2, _t, _w, **thermal_options)
+    JB_1  = J_B(y1_2, _t, _w, **thermal_options)
+    JB_2  = J_B(y2_2, _t, _w, **thermal_options)
 
-    JB_W  = J_B(yWT2, _t, _w)
-    JB_Z  = J_B(yZT2, _t, _w)
-    JB_A  = J_B(yAT2, _t, _w)
+    JB_W  = J_B(yWT2, _t, _w, **thermal_options)
+    JB_Z  = J_B(yZT2, _t, _w, **thermal_options)
+    JB_A  = J_B(yAT2, _t, _w, **thermal_options)
 
-    JF_t  = J_F(yt2_T, _t, _w)
+    JF_t  = J_F(yt2_T, _t, _w, **thermal_options)
 
     # Scalars:
     # 3 Goldstones + 2 scalar eigenmodes

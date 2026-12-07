@@ -1,10 +1,21 @@
-import torch
+from functools import lru_cache
+from pathlib import Path
+import sys
+
 import numpy as np
-import torch.autograd as autograd
+import torch
 
 from perturbation.config_params import k_IR, t_range, finite_T
 
-from perturbation.rges import make_running_couplings
+from perturbation.rges import PARAM_ORDER, make_running_couplings, solve_rge
+
+repo_root = str(Path(__file__).resolve().parents[1])
+if repo_root not in sys.path:
+    sys.path.append(repo_root)
+from frg_discrete.frg_discrete.perturbation.rges import extend_running_couplings
+
+K_IR_REF = k_IR
+K_UV = K_IR_REF * np.exp(-t_range)
 rc = make_running_couplings(mu0=k_IR, mu_end=2000.0)
 
 _tuv=0.
@@ -27,49 +38,30 @@ def _torch_from_rc(arr, ref):
         t = torch.as_tensor(arr, dtype=ref.dtype, device=ref.device).reshape_as(ref)
     return t
 
-def _rge_t_from_phys_t(t_phys):
-    # t_phys: torch.Tensor (batch,1)
-    t_phys_np = t_phys.detach().cpu().numpy()
-    # first flatten to 1D
-    t_flat = t_phys_np.reshape(-1)
-    t_rge_flat = np.log(k_IR) + (-t_range) + t_flat
-    t_min = rc["t_min"]
-    t_max = rc["t_max"]
-    # clamp with a little margin on the lower side only
-    t_rge_flat = np.maximum(t_rge_flat, t_min + 1e-8)
-    
-    return t_rge_flat  # returned still as 1D (N,)
+@lru_cache(maxsize=8)
+def running_for_endpoint(k_ir):
+    """Extend the 150 GeV matched trajectory down without changing the UV data."""
+    return extend_running_couplings(rc, min(k_ir, K_IR_REF), solve_rge, PARAM_ORDER)
+
+
+def running_values(t, *, k_ir=K_IR_REF):
+    """Evaluate the two-loop MS-bar RGE at mu=k(t)."""
+    trajectory = running_for_endpoint(k_ir)
+    t = np.asarray(t, dtype=float)
+    edge_offset = 1e-8 if trajectory is rc else 0.
+    t_rge = np.maximum(np.log(K_UV) + t.reshape(-1), trajectory["t_min"] + edge_offset)
+    g1, g2, _, yt, lam_h, lam_s, portal, mass_h, mass_s = trajectory["vec"](t_rge).reshape((9, *t.shape))
+    return g1, g2, yt, lam_h, lam_s, portal, mass_h, mass_s
+
 
 def get_running_couplings(t):
-    # t: torch.Tensor with shape (N,1) or (...,1)
-    t_rge_flat = _rge_t_from_phys_t(t)          # shape (N,)
-    g1_flat = rc["g1"](t_rge_flat)              # shape (N,)
-    g2_flat = rc["g2"](t_rge_flat)
-    yt_flat = rc["yt"](t_rge_flat)
-    lamS_flat = rc["lamS"](t_rge_flat)
-    lamHS_flat = rc["lamHS"](t_rge_flat)
-    # restore to the same shape as the original t
-    g1_ = _torch_from_rc(g1_flat.reshape(-1, 1), t)
-    g2_ = _torch_from_rc(g2_flat.reshape(-1, 1), t)
-    yt_ = _torch_from_rc(yt_flat.reshape(-1, 1), t)
-    lamS_ = _torch_from_rc(lamS_flat.reshape(-1, 1), t)
-    lamHS_ = _torch_from_rc(lamHS_flat.reshape(-1, 1), t)
-    return g1_, g2_, yt_, lamS_, lamHS_
+    g1, g2, yt, _, lam_s, portal, _, _ = running_values(t.detach().cpu().numpy())
+    return tuple(_torch_from_rc(value, t) for value in (g1, g2, yt, lam_s, portal))
+
 
 def get_running_quartics(t):
-    t_rge_flat = _rge_t_from_phys_t(t)
-    lamH_flat = rc["lam"](t_rge_flat)
-    lamS_flat = rc["lamS"](t_rge_flat)
-    lamHS_flat = rc["lamHS"](t_rge_flat)
-    lamH_ = _torch_from_rc(lamH_flat.reshape(-1, 1), t)
-    lamS_ = _torch_from_rc(lamS_flat.reshape(-1, 1), t)
-    lamHS_ = _torch_from_rc(lamHS_flat.reshape(-1, 1), t)
-    return lamH_, lamS_, lamHS_
+    return tuple(_torch_from_rc(value, t) for value in running_values(t.detach().cpu().numpy())[3:6])
 
-def get_running_masses(t):    
-    t_rge_flat = _rge_t_from_phys_t(t)
-    mhsq_flat = rc["mhsq"](t_rge_flat)
-    mssq_flat = rc["mssq"](t_rge_flat)
-    mhsq_ = _torch_from_rc(mhsq_flat.reshape(-1, 1), t)
-    mssq_ = _torch_from_rc(mssq_flat.reshape(-1, 1), t)
-    return mhsq_, mssq_
+
+def get_running_masses(t):
+    return tuple(_torch_from_rc(value, t) for value in running_values(t.detach().cpu().numpy())[6:])

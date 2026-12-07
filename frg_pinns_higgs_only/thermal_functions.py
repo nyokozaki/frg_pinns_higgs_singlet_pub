@@ -2,9 +2,8 @@ import torch
 import numpy as np
 import torch.autograd as autograd
 
-from perturbation.config_params import tau_uv, k_IR, t_range
-from running_couplings import tree_params, get_running_couplings, get_running_masses, get_running_quartics
-[aH,lamH] = tree_params
+from perturbation import config_params as physics
+from running_couplings import get_running_couplings, get_running_masses, get_running_quartics
 
 NGS=3.0
 # ============================================================
@@ -42,7 +41,7 @@ def scalar_masses_bare_and_debye(rho_phys, t_phys):
 
     All masses are dimensionless m^2 in the FRG convention.
     """
-    kt = k_IR * torch.exp(-t_range + t_phys)
+    kt = physics.k_UV * torch.exp(t_phys)
 
     with torch.no_grad():
         g1_, g2_, yt_ = get_running_couplings(t_phys)
@@ -53,7 +52,7 @@ def scalar_masses_bare_and_debye(rho_phys, t_phys):
     u_rho = (muH2_t + 2.0 * lamH_t * rho_phys)
     u_rhorho = (2.0 * lamH_t)
 
-    tau_t = tau_uv * torch.exp(-t_phys)
+    tau_t = physics.tau_uv * torch.exp(-t_phys)
 
     Pi_H = (
         (3.0 * g2_**2 + g1_**2) / 16.0
@@ -88,7 +87,7 @@ def gauge_masses_bare_and_longitudinal_debye(rho_phys, t_phys):
       - Ring term should use longitudinal Debye-improved masses only.
     """
     eps = 1e-10
-    tau_t = tau_uv * torch.exp(-t_phys)
+    tau_t = physics.tau_uv * torch.exp(-t_phys)
 
     with torch.no_grad():
         g1, g2, yt = get_running_couplings(t_phys)
@@ -132,13 +131,7 @@ def u_thermal_finiteT(t_phys, rho_phys):
 
       u_th = u_1loop(bare masses in J_B/J_F)
 
-    The Arnold-Espinosa ring/daisy correction (zero-mode only) is intentionally
-    NOT included here -- it lives separately in get_u_ring() below. Callers that
-    need the physical (ring-resummed) potential must add get_u_ring() themselves
-    (see show_UV1D.py, compare_ext_noext.py); this bare 1-loop version is what
-    loss_extensions.py's del_aH (-> F_H_target) is built from, deliberately,
-    since a third rho-derivative of the ring piece is non-analytic at rho=0
-    (see CLAUDE.md).
+    Add get_u_ring() to apply the Arnold–Espinosa zero-mode correction.
 
     Included modes:
       - scalar: Higgs eigenmode + 3 Goldstones
