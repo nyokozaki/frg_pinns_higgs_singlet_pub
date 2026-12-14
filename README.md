@@ -21,6 +21,10 @@ python -m pip install -r requirements.txt
 
 The PINN training examples use CUDA. Install a CUDA-enabled PyTorch build for GPU training or pass `--device cpu` to use the CPU. The Julia benchmark commands require `julia` on `PATH` and use Julia standard libraries. The bounce plot requires `cosmoTransitions`, which can be installed with `python -m pip install cosmoTransitions`.
 
+## Trained models
+
+Download the model weights, run settings, and loss histories from the [v2.0 release](https://github.com/nyokozaki/frg_pinns_higgs_singlet_pub/releases/tag/v2.0). Extract the ZIP archives from the repository root. The plot commands below use the extracted run directories and can be run directly with the downloaded weights.
+
 ## Grid benchmarks
 
 Run these commands from the repository root. A small SciPy example generates a solution array and a PDF.
@@ -120,14 +124,20 @@ python frg_pinns_higgs_singlet/train_networks.py 2D \
     --epochs 5000 --continue-lr 3e-4 --device cuda
 MPLBACKEND=Agg python frg_pinns_higgs_singlet/show_UV2D.py \
     --data-dir "$continued_run" --device cpu --out-dir figures/pinn_T100_add5000
+```
+
+The continuation writes its checkpoints and settings to the output directory. Repeat the same command to resume an interrupted continuation.
+
+The paper's two-field infrared potential and bounce use the $T=100$ GeV $4\times4$ run trained without pretraining. Run the following from the repository root.
+
+```bash
 python frg_pinns_higgs_singlet/plot_litim_bounce.py \
-    --data-dir "$continued_run" --out figures/pinn_bounce_T100_litim_kIR150.pdf \
+    --data-dir frg_pinns_higgs_singlet/data_UV_2D_litim_T100.0_lpa-prime_4x4_tuniform \
+    --out figures/pinn_bounce_T100_litim_kIR150.pdf \
     --potential-out figures/pinn_potential_T100_litim_kIR150.pdf
 ```
 
-The continuation writes its checkpoints and settings to the output directory. Repeat the same command to resume. The bounce script refines the PINN trajectory by solving the coupled radial equations and reports the barrier height and $S_3/T$ for the PINN and Arnold–Espinosa potentials.
-
-This source checkout contains no trained weights or precomputed benchmark arrays. Train the models and run the solvers above to generate the data.
+The bounce script refines the PINN trajectory by solving the coupled radial equations and reports the barrier height and $S_3/T$ for the PINN and Arnold–Espinosa potentials.
 
 ## Verification
 

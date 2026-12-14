@@ -21,7 +21,7 @@ from scipy.optimize import minimize_scalar
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-MODELS = HERE / "data_UV_2D_litim_T100.0_lpa-prime_3x3"
+MODELS = HERE / "data_UV_2D_litim_T100.0_lpa-prime_4x4_tuniform"
 
 
 def load_pinn_grid(data_dir, n_points):
@@ -200,7 +200,7 @@ def draw_potential(rho, sigma, potential, blocks, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--n-points", type=int, default=107, help="grid samples per field block")
+    parser.add_argument("--n-points", type=int, default=80, help="grid samples per field block")
     parser.add_argument("--data-dir", "--model-dir", type=Path, default=MODELS,
                         help="trained T=100 GeV model directory")
     parser.add_argument("--out", type=Path, default=ROOT / "figures/pinn_bounce_T100_litim_kIR150.pdf")
@@ -243,7 +243,7 @@ def main():
             args.potential_out.parent.mkdir(parents=True, exist_ok=True)
             draw_potential(rho, sigma, corrected, blocks, args.potential_out)
         fig, ax = plt.subplots(figsize=(4.75, 3.25), layout="constrained")
-        ax.plot(*nn_curve, color="#008a9b", ls=(0, (2.8, 1.4)), lw=1.7,
+        ax.plot(*nn_curve, color="#b92b32", ls="--", lw=1.7,
                 label="PINN + longitudinal gauge ring")
         ax.plot(*ref_curve, color="#23823b", ls=":", lw=2.,
                 label="Arnold–Espinosa")
